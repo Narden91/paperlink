@@ -5,6 +5,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod discover;
 pub mod error;
 pub mod git;
 pub mod glob_resolve;

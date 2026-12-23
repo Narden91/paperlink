@@ -5,11 +5,16 @@ use std::path::{Path, PathBuf};
 
 use paperlink::cli::{InitArgs, LinkArgs, StatusArgs, SyncArgs, VerifyArgs};
 use paperlink::config::{
-    default_study_name, ensure_outside_code_dir, is_valid_single_dir_name, load_local_config,
-    load_sync_config, strip_verbatim_prefix,
+    default_study_name, ensure_outside_code_dir, find_paper_root, is_valid_single_dir_name,
+    load_local_config, load_sync_config, resolve_code_dir_from, strip_verbatim_prefix,
+};
+use paperlink::discover::{
+    CandidateArtifact, DiscoveryResult, apply_selection_to_config, discover_codebase_candidates,
+    save_sync_config,
 };
 use paperlink::git::{GitMetadata, inspect_git};
 use paperlink::init::{run_init, run_link, sanitize_workspace_slug};
+use paperlink::manifest::ArtifactCategory;
 use paperlink::status::compute_status;
 use paperlink::sync::run_sync;
 use paperlink::templates::{TemplateSource, list_templates, resolve_template};
@@ -69,6 +74,143 @@ pub struct TaskResult {
     pub lines: Vec<LogLine>,
     /// Newly created manuscript directory when `Create` succeeds.
     pub created_paper_dir: Option<PathBuf>,
+}
+
+/// Category filter for the GUI assisted `sync.toml` selector.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CategoryFilter {
+    #[default]
+    All,
+    Figures,
+    Tables,
+    Metrics,
+    Files,
+}
+
+impl CategoryFilter {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Figures => "Figures",
+            Self::Tables => "Tables",
+            Self::Metrics => "Metrics",
+            Self::Files => "Files",
+        }
+    }
+
+    #[must_use]
+    pub const fn matches(self, cat: ArtifactCategory) -> bool {
+        match self {
+            Self::All => true,
+            Self::Figures => matches!(cat, ArtifactCategory::Figures),
+            Self::Tables => matches!(cat, ArtifactCategory::Tables),
+            Self::Metrics => matches!(cat, ArtifactCategory::Metrics),
+            Self::Files => matches!(cat, ArtifactCategory::Files),
+        }
+    }
+}
+
+/// Result returned from scanning `code_dir` on a background thread.
+#[derive(Debug, Clone)]
+pub struct ScanResult {
+    pub paper_dir: PathBuf,
+    pub code_dir: PathBuf,
+    pub discovery: DiscoveryResult,
+}
+
+/// Scan the linked codebase read-only and merge with current `sync.toml` selections.
+pub fn execute_scan(
+    paper_dir: PathBuf,
+    cwd: &Path,
+    env_code_dir: Option<&str>,
+    include_all: bool,
+) -> Result<ScanResult, String> {
+    let root = find_paper_root(Some(&paper_dir), cwd).map_err(|e| e.to_string())?;
+    let cfg = load_sync_config(&root).map_err(|e| e.to_string())?;
+    let canonical_code =
+        resolve_code_dir_from(&root, cwd, None, env_code_dir).map_err(|e| e.to_string())?;
+    let discovery = discover_codebase_candidates(&canonical_code, &cfg, include_all)
+        .map_err(|e| e.to_string())?;
+    Ok(ScanResult {
+        paper_dir: root,
+        code_dir: strip_verbatim_prefix(&canonical_code),
+        discovery,
+    })
+}
+
+/// Save assisted artifact selections to `sync.toml` and optionally run `paperlink sync`.
+#[must_use]
+pub fn execute_save_selection(
+    paper_dir: PathBuf,
+    items: &[CandidateArtifact],
+    cwd: &Path,
+    env_code_dir: Option<&str>,
+    also_sync: bool,
+    sync_opts: (bool, bool, bool),
+) -> TaskResult {
+    let save_res = (|| -> paperlink::Result<(PathBuf, usize, usize, usize, usize)> {
+        let root = find_paper_root(Some(&paper_dir), cwd)?;
+        let cfg = load_sync_config(&root)?;
+        let canonical_code = resolve_code_dir_from(&root, cwd, None, env_code_dir)?;
+        let updated = apply_selection_to_config(&cfg, items)?;
+        let saved = save_sync_config(&root, &canonical_code, &updated)?;
+        Ok((
+            saved,
+            updated.figures.len(),
+            updated.tables.len(),
+            updated.files.len(),
+            updated.metrics.sources.len(),
+        ))
+    })();
+
+    let (saved_path, figs, tabs, files, metrics) = match save_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            return TaskResult {
+                ok: false,
+                headline: "Failed to save sync.toml".to_owned(),
+                lines: vec![LogLine::error(err.to_string())],
+                created_paper_dir: None,
+            };
+        }
+    };
+
+    let mut lines = vec![LogLine::success(format!(
+        "Saved {} ({figs} figure(s), {tabs} table(s), {files} file(s), {metrics} metric source(s)).",
+        saved_path.display()
+    ))];
+
+    if !also_sync {
+        return TaskResult {
+            ok: true,
+            headline: "Saved sync.toml".to_owned(),
+            lines,
+            created_paper_dir: None,
+        };
+    }
+
+    let (strict, dry_run, no_prune) = sync_opts;
+    let sync_args = SyncArgs {
+        paper: Some(paper_dir),
+        code: None,
+        dry_run,
+        strict,
+        no_prune,
+        json: false,
+    };
+    let sync_res = execute_sync(&sync_args, cwd, env_code_dir);
+    lines.extend(sync_res.lines);
+    TaskResult {
+        ok: sync_res.ok,
+        headline: if sync_res.ok {
+            format!("Saved sync.toml & {}", sync_res.headline)
+        } else {
+            format!("Saved sync.toml, but {}", sync_res.headline)
+        },
+        lines,
+        created_paper_dir: None,
+    }
 }
 
 /// Template metadata cached for the template selector UI.
@@ -826,5 +968,49 @@ mod tests {
 
         let verify = execute_verify(paper_dir, true, root.path());
         assert!(verify.ok, "{:?}", verify.lines);
+    }
+
+    #[test]
+    fn scan_toggle_save_and_sync_round_trip() {
+        let root = TempDir::new().unwrap();
+        let code = root.path().join("bio-study");
+        let dest_parent = root.path().join("papers");
+        fs::create_dir_all(code.join("outputs")).unwrap();
+        fs::create_dir_all(&dest_parent).unwrap();
+        fs::write(code.join("outputs/roc.pdf"), b"%PDF-roc").unwrap();
+        fs::write(code.join("outputs/metrics.json"), r#"{"auroc": 0.93}"#).unwrap();
+
+        let mut form = CreateForm {
+            code_dir: code.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        form.sync_defaults_from_code_dir();
+        form.parent_dir = dest_parent.to_string_lossy().into_owned();
+        form.parent_dir_custom = true;
+        form.init_git = false;
+        form.create_workspace = false;
+
+        let created = execute_create(&form.to_init_args().unwrap(), false, root.path());
+        assert!(created.ok, "{:?}", created.lines);
+        let paper_dir = created.created_paper_dir.unwrap();
+
+        let mut scanned = execute_scan(paper_dir.clone(), root.path(), None, false).unwrap();
+        assert_eq!(scanned.discovery.items.len(), 2);
+        for item in &mut scanned.discovery.items {
+            item.selected = true;
+        }
+
+        let res = execute_save_selection(
+            paper_dir.clone(),
+            &scanned.discovery.items,
+            root.path(),
+            None,
+            true,
+            (false, false, false),
+        );
+        assert!(res.ok, "{:?}", res.lines);
+        assert!(paper_dir.join("generated/figures/roc.pdf").is_file());
+        let tex = fs::read_to_string(paper_dir.join("generated/results.tex")).unwrap();
+        assert!(tex.contains(r"\defres{auroc}{0.93}"));
     }
 }

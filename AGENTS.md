@@ -23,7 +23,7 @@ This file gives coding agents the exact map, invariants, and checks for developi
 | `glob_resolve.rs` | `globset` + `walkdir` expansion and destination collision detection. |
 | `manifest.rs` | Deterministic sorted `MANIFEST.json` schema and I/O. |
 | `templates.rs` | Embedded built-in templates and `<config_dir>/paperlink/templates` overrides. |
-| `init.rs` / `interactive.rs` | `init`, `link`, `.code-workspace` writer, and zero-dep `wizard` CLI prompts. |
+| `init.rs` / `interactive.rs` / `discover.rs` | `init`, `link`, `.code-workspace` writer, read-only artifact discovery, and zero-dep `wizard`/`select` CLI prompts. |
 | `sync.rs` / `status.rs` / `verify.rs` / `watch.rs` | Incremental sync/prune, drift classification, standalone `.tex`/`.typ` verifier, debounced `notify` loop. |
 
 ## Non-Negotiable Coding Rules

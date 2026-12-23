@@ -26,6 +26,8 @@ pub enum Commands {
     Wizard(WizardArgs),
     /// Point an existing manuscript repository at a local checkout of the codebase.
     Link(LinkArgs),
+    /// Interactively select codebase figures, tables, files, and metrics for `sync.toml`.
+    Select(SelectArgs),
     /// Pull declared figures, tables, files, and metrics into `generated/`.
     Sync(SyncArgs),
     /// Report drift between the codebase, `sync.toml`, and `generated/MANIFEST.json`.
@@ -91,6 +93,22 @@ pub struct LinkArgs {
     /// Manuscript root directory (default: walk up from current directory to find `sync.toml`).
     #[arg(long)]
     pub paper: Option<PathBuf>,
+}
+
+/// Arguments for `paperlink select`.
+#[derive(Debug, Clone, Args)]
+pub struct SelectArgs {
+    /// Manuscript root directory (default: locate nearest `sync.toml` upward).
+    #[arg(long)]
+    pub paper: Option<PathBuf>,
+
+    /// Override `code_dir` for this run.
+    #[arg(long)]
+    pub code: Option<PathBuf>,
+
+    /// Include all file extensions instead of only common artifact types.
+    #[arg(long)]
+    pub all_files: bool,
 }
 
 /// Arguments for `paperlink sync`.

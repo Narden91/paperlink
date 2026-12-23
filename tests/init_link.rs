@@ -169,3 +169,40 @@ fn wizard_cli_creates_manuscript_interactively_without_touching_code_dir() {
     assert!(paper.join("generated/results.tex").is_file());
     assert!(paper.join("generated/MANIFEST.json").is_file());
 }
+
+#[test]
+fn select_cli_configures_sync_toml_and_syncs_without_touching_code_dir() {
+    let fx = StudyFixture::new();
+    let before_files = snapshot_tree(&fx.code_dir);
+    let before_git = git_status_porcelain(&fx.code_dir);
+    let paper = fx.paper_dir();
+
+    paperlink_cmd()
+        .args([
+            "init",
+            fx.code_dir.to_str().unwrap(),
+            "--no-git",
+            "--no-workspace",
+        ])
+        .assert()
+        .success();
+
+    // Select all discovered artifacts (main_table.tex, metrics.json, roc_curve.pdf), save, and sync.
+    paperlink_cmd()
+        .args(["select", "--paper", paper.to_str().unwrap()])
+        .write_stdin("a\ns\ny\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Updated"))
+        .stdout(predicate::str::contains("Sync completed"));
+
+    // Invariant 1: code_dir remains completely untouched.
+    assert_eq!(snapshot_tree(&fx.code_dir), before_files);
+    assert_eq!(git_status_porcelain(&fx.code_dir), before_git);
+
+    assert!(paper.join("generated/figures/roc_curve.pdf").is_file());
+    assert!(paper.join("generated/tables/main_table.tex").is_file());
+    let tex = fs::read_to_string(paper.join("generated/results.tex")).unwrap();
+    assert!(tex.contains(r"\defres{test_auroc}{0.9142}"));
+    assert!(tex.contains(r"\defres{n_samples}{12400}"));
+}

@@ -7,12 +7,14 @@ use std::thread;
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 use paperlink::cli::SyncArgs;
 use paperlink::config::CODE_DIR_ENV_VAR;
+use paperlink::discover::{CandidateArtifact, MAX_DISCOVERED_FILES, default_dest_for_source};
 use paperlink::git::{GitMetadata, inspect_git};
+use paperlink::manifest::ArtifactCategory;
 
 use crate::actions::{
-    CreateForm, CreatePreview, LogLevel, LogLine, ManageForm, ManuscriptOverview, TaskResult,
-    TemplateChoice, execute_create, execute_link, execute_status, execute_sync, execute_verify,
-    load_template_choices,
+    CategoryFilter, CreateForm, CreatePreview, LogLevel, LogLine, ManageForm, ManuscriptOverview,
+    ScanResult, TaskResult, TemplateChoice, execute_create, execute_link, execute_save_selection,
+    execute_scan, execute_status, execute_sync, execute_verify, load_template_choices,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +36,40 @@ enum WorkerMessage {
         target: PickerTarget,
         path: Option<PathBuf>,
     },
+    ScanFinished(Result<ScanResult, String>),
     TaskFinished(TaskResult),
+}
+
+#[derive(Default)]
+struct ArtifactSelectorState {
+    scanned_paper_dir: Option<PathBuf>,
+    scanned_code_dir: Option<PathBuf>,
+    items: Vec<CandidateArtifact>,
+    preserved_globs: Vec<(ArtifactCategory, String, String)>,
+    preserved_csv_tables: Vec<String>,
+    truncated: bool,
+    dirty: bool,
+    filter: String,
+    category: CategoryFilter,
+    include_all: bool,
+    error: Option<String>,
+}
+
+impl ArtifactSelectorState {
+    fn reset(&mut self) {
+        self.scanned_paper_dir = None;
+        self.scanned_code_dir = None;
+        self.items.clear();
+        self.preserved_globs.clear();
+        self.preserved_csv_tables.clear();
+        self.truncated = false;
+        self.dirty = false;
+        self.error = None;
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.scanned_paper_dir.is_some()
+    }
 }
 
 /// Top-level `eframe::App` state.
@@ -49,6 +84,7 @@ pub struct PaperlinkApp {
     git_rx: Option<Receiver<(PathBuf, Option<GitMetadata>)>>,
     manage_form: ManageForm,
     manage_overview: ManuscriptOverview,
+    selector: ArtifactSelectorState,
     busy_label: Option<String>,
     last_result: Option<TaskResult>,
     rx: Option<Receiver<WorkerMessage>>,
@@ -85,6 +121,7 @@ impl PaperlinkApp {
             git_rx: None,
             manage_form,
             manage_overview,
+            selector: ArtifactSelectorState::default(),
             busy_label: None,
             last_result: None,
             rx: None,
@@ -212,11 +249,13 @@ impl PaperlinkApp {
                         }
                         PickerTarget::ManagePaper => {
                             self.manage_form.paper_dir = s;
+                            self.selector.reset();
                             self.refresh_manage_overview();
                         }
                         PickerTarget::ManageRelinkCode => {
                             let paper = PathBuf::from(self.manage_form.paper_dir.trim());
                             let cwd = current_dir_fallback();
+                            self.selector.reset();
                             self.spawn_task(ctx, "Updating link...", move || {
                                 execute_link(paper, picked, &cwd)
                             });
@@ -224,13 +263,54 @@ impl PaperlinkApp {
                     }
                 }
             }
+            WorkerMessage::ScanFinished(scan_res) => match scan_res {
+                Ok(scan) => {
+                    self.selector.scanned_paper_dir = Some(scan.paper_dir);
+                    self.selector.scanned_code_dir = Some(scan.code_dir);
+                    self.selector.items = scan.discovery.items;
+                    self.selector.preserved_globs = scan.discovery.preserved_globs;
+                    self.selector.preserved_csv_tables = scan.discovery.preserved_csv_tables;
+                    self.selector.truncated = scan.discovery.truncated;
+                    self.selector.dirty = false;
+                    self.selector.error = None;
+                }
+                Err(err) => {
+                    self.selector.reset();
+                    self.selector.error = Some(err);
+                }
+            },
             WorkerMessage::TaskFinished(result) => {
+                if result.ok {
+                    self.selector.dirty = false;
+                }
                 self.last_result = Some(result);
                 self.cached_git_code_dir = None;
                 self.refresh_create_preview(ctx);
                 self.refresh_manage_overview();
             }
         }
+    }
+
+    fn trigger_scan(&mut self, ctx: &egui::Context) {
+        if self.is_busy() || !self.manage_overview.valid_manuscript {
+            return;
+        }
+        let paper = PathBuf::from(self.manage_form.paper_dir.trim());
+        let cwd = current_dir_fallback();
+        let env_code = std::env::var(CODE_DIR_ENV_VAR).ok();
+        let include_all = self.selector.include_all;
+
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.busy_label = Some("Scanning codebase...".to_owned());
+        self.rx = Some(rx);
+        self.selector.error = None;
+
+        thread::spawn(move || {
+            let res = execute_scan(paper, &cwd, env_code.as_deref(), include_all);
+            let _ = tx.send(WorkerMessage::ScanFinished(res));
+            ctx_clone.request_repaint();
+        });
     }
 
     fn pick_folder(&mut self, ctx: &egui::Context, target: PickerTarget, title: &'static str) {
@@ -673,6 +753,8 @@ impl PaperlinkApp {
         self.render_manage_repo_card(ui, ctx, &palette);
         ui.add_space(12.0);
         self.render_manage_actions_card(ui, ctx, &palette);
+        ui.add_space(12.0);
+        self.render_artifact_selector_card(ui, ctx, &palette);
     }
 
     fn render_manage_repo_card(
@@ -707,6 +789,7 @@ impl PaperlinkApp {
             });
 
             if dir_changed {
+                self.selector.reset();
                 self.refresh_manage_overview();
             }
 
@@ -863,7 +946,354 @@ impl PaperlinkApp {
         }
     }
 
-    fn render_output_panel(&mut self, ui: &mut egui::Ui) {
+    fn render_artifact_selector_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+    ) {
+        let enabled = !self.is_busy() && self.manage_overview.valid_manuscript;
+        let mut request_scan = false;
+        let mut request_save: Option<bool> = None;
+
+        section_card(ui, palette, "Select Artifacts (sync.toml)", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let scan_label = if self.selector.is_loaded() {
+                    "Rescan Codebase"
+                } else {
+                    "Scan Codebase"
+                };
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::Button::new(scan_label).min_size(Vec2::new(128.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    request_scan = true;
+                }
+                if ui
+                    .checkbox(&mut self.selector.include_all, "Show all files")
+                    .changed()
+                    && self.selector.is_loaded()
+                {
+                    request_scan = true;
+                }
+                if let Some(ref code_dir) = self.selector.scanned_code_dir {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} file(s) found in {}",
+                            self.selector.items.len(),
+                            display_clean_path(code_dir)
+                        ))
+                        .size(11.5)
+                        .color(palette.text_muted),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Scan the linked codebase to check/uncheck figures, tables, files, and metrics visually.",
+                        )
+                        .size(12.0)
+                        .color(palette.text_muted),
+                    );
+                }
+            });
+
+            if let Some(ref err) = self.selector.error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err).size(12.0).color(palette.error));
+            }
+
+            if !self.selector.is_loaded() {
+                return;
+            }
+
+            if !self.selector.preserved_globs.is_empty()
+                || !self.selector.preserved_csv_tables.is_empty()
+            {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Preserved on save: {} glob rule(s), {} CSV table rule(s).",
+                        self.selector.preserved_globs.len(),
+                        self.selector.preserved_csv_tables.len()
+                    ))
+                    .size(11.5)
+                    .color(palette.text_muted),
+                );
+            }
+            if self.selector.truncated {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Scan capped at {MAX_DISCOVERED_FILES} files; edit sync.toml directly for globs or additional files."
+                    ))
+                    .size(11.5)
+                    .color(palette.warn),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_sized(
+                    [210.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.selector.filter)
+                        .hint_text("Filter path or destination..."),
+                );
+                for cat_filter in [
+                    CategoryFilter::All,
+                    CategoryFilter::Figures,
+                    CategoryFilter::Tables,
+                    CategoryFilter::Metrics,
+                    CategoryFilter::Files,
+                ] {
+                    if tab_pill(
+                        ui,
+                        palette,
+                        self.selector.category == cat_filter,
+                        cat_filter.label(),
+                    )
+                    .clicked()
+                    {
+                        self.selector.category = cat_filter;
+                    }
+                }
+            });
+
+            let filter_lower = self.selector.filter.trim().to_ascii_lowercase();
+            let visible_indices: Vec<usize> = self
+                .selector
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    self.selector.category.matches(item.category)
+                        && (filter_lower.is_empty()
+                            || item.source_rel.to_ascii_lowercase().contains(&filter_lower)
+                            || item.dest.to_ascii_lowercase().contains(&filter_lower))
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.small_button("Select visible").clicked() {
+                    for &idx in &visible_indices {
+                        self.selector.items[idx].selected = true;
+                    }
+                    self.selector.dirty = true;
+                }
+                if ui.small_button("Deselect visible").clicked() {
+                    for &idx in &visible_indices {
+                        self.selector.items[idx].selected = false;
+                    }
+                    self.selector.dirty = true;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Showing {} of {}",
+                        visible_indices.len(),
+                        self.selector.items.len()
+                    ))
+                    .size(11.5)
+                    .color(palette.text_muted),
+                );
+            });
+
+            ui.add_space(6.0);
+            Frame::new()
+                .fill(palette.subtle_bg)
+                .corner_radius(CornerRadius::same(6))
+                .stroke(Stroke::new(1.0, palette.border))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    if visible_indices.is_empty() {
+                        ui.label(
+                            RichText::new("No matching files in codebase.")
+                                .size(12.0)
+                                .color(palette.text_muted),
+                        );
+                        return;
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("artifact_selector_scroll")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for &idx in &visible_indices {
+                                let item = &mut self.selector.items[idx];
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut item.selected, "").changed() {
+                                        self.selector.dirty = true;
+                                    }
+
+                                    let prev_cat = item.category;
+                                    egui::ComboBox::from_id_salt(("selector_cat", idx))
+                                        .width(72.0)
+                                        .selected_text(category_short_label(item.category))
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut item.category,
+                                                ArtifactCategory::Figures,
+                                                "Figure",
+                                            );
+                                            ui.selectable_value(
+                                                &mut item.category,
+                                                ArtifactCategory::Tables,
+                                                "Table",
+                                            );
+                                            ui.selectable_value(
+                                                &mut item.category,
+                                                ArtifactCategory::Metrics,
+                                                "Metric",
+                                            );
+                                            ui.selectable_value(
+                                                &mut item.category,
+                                                ArtifactCategory::Files,
+                                                "File",
+                                            );
+                                        });
+                                    if item.category != prev_cat {
+                                        if item.category == ArtifactCategory::Metrics {
+                                            item.dest.clear();
+                                        } else if item.dest.is_empty() {
+                                            item.dest = default_dest_for_source(&item.source_rel);
+                                        }
+                                        self.selector.dirty = true;
+                                    }
+
+                                    let path_color = if item.selected {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_muted
+                                    };
+                                    ui.label(
+                                        RichText::new(&item.source_rel)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(path_color),
+                                    );
+
+                                    if item.category == ArtifactCategory::Metrics {
+                                        ui.label(
+                                            RichText::new("-> metrics")
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                        );
+                                    } else if item.selected {
+                                        ui.label(
+                                            RichText::new("->")
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                        );
+                                        if ui
+                                            .add_sized(
+                                                [150.0, 22.0],
+                                                egui::TextEdit::singleline(&mut item.dest)
+                                                    .hint_text("dest filename"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.selector.dirty = true;
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new(format!("-> {}", item.dest))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                });
+
+            ui.add_space(8.0);
+            let (mut n_fig, mut n_tab, mut n_met, mut n_file) = (0usize, 0usize, 0usize, 0usize);
+            for item in self.selector.items.iter().filter(|i| i.selected) {
+                match item.category {
+                    ArtifactCategory::Figures => n_fig += 1,
+                    ArtifactCategory::Tables => n_tab += 1,
+                    ArtifactCategory::Metrics => n_met += 1,
+                    ArtifactCategory::Files => n_file += 1,
+                }
+            }
+            let total_sel = n_fig + n_tab + n_met + n_file;
+            let dirty_note = if self.selector.dirty {
+                "  •  unsaved changes"
+            } else {
+                ""
+            };
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::Button::new("Save to sync.toml").min_size(Vec2::new(130.0, 30.0)),
+                    )
+                    .clicked()
+                {
+                    request_save = Some(false);
+                }
+
+                let save_sync_btn = egui::Button::new(
+                    RichText::new("Save & Sync").strong().color(Color32::WHITE),
+                )
+                .fill(if enabled {
+                    palette.accent
+                } else {
+                    palette.disabled_bg
+                })
+                .min_size(Vec2::new(115.0, 30.0));
+                if ui.add_enabled(enabled, save_sync_btn).clicked() {
+                    request_save = Some(true);
+                }
+
+                ui.label(
+                    RichText::new(format!(
+                        "{total_sel} selected ({n_fig} fig, {n_tab} tab, {n_met} metric, {n_file} file){dirty_note}"
+                    ))
+                    .size(12.0)
+                    .color(if self.selector.dirty {
+                        palette.warn
+                    } else {
+                        palette.text_muted
+                    }),
+                );
+            });
+        });
+
+        if request_scan {
+            self.trigger_scan(ctx);
+        } else if let Some(also_sync) = request_save {
+            let paper = PathBuf::from(self.manage_form.paper_dir.trim());
+            let items = self.selector.items.clone();
+            let cwd = current_dir_fallback();
+            let env_code = std::env::var(CODE_DIR_ENV_VAR).ok();
+            let sync_opts = (
+                self.manage_form.sync_strict,
+                self.manage_form.sync_dry_run,
+                self.manage_form.sync_no_prune,
+            );
+            let label = if also_sync {
+                "Saving sync.toml & syncing..."
+            } else {
+                "Saving sync.toml..."
+            };
+            self.spawn_task(ctx, label, move || {
+                execute_save_selection(
+                    paper,
+                    &items,
+                    &cwd,
+                    env_code.as_deref(),
+                    also_sync,
+                    sync_opts,
+                )
+            });
+        }
+    }
+
+    fn render_output_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let palette = Palette::for_mode(self.dark_mode);
         let mut clear_result = false;
         let mut open_paper: Option<PathBuf> = None;
@@ -932,8 +1362,10 @@ impl PaperlinkApp {
         }
         if let Some(paper) = open_paper {
             self.manage_form.paper_dir = paper.to_string_lossy().into_owned();
+            self.selector.reset();
             self.refresh_manage_overview();
             self.tab = ActiveTab::Manage;
+            self.trigger_scan(ctx);
         }
     }
 }
@@ -960,9 +1392,18 @@ impl eframe::App for PaperlinkApp {
                         ActiveTab::Create => self.render_create_tab(ui, ctx),
                         ActiveTab::Manage => self.render_manage_tab(ui, ctx),
                     }
-                    self.render_output_panel(ui);
+                    self.render_output_panel(ui, ctx);
                 });
             });
+    }
+}
+
+const fn category_short_label(cat: ArtifactCategory) -> &'static str {
+    match cat {
+        ArtifactCategory::Figures => "Figure",
+        ArtifactCategory::Tables => "Table",
+        ArtifactCategory::Metrics => "Metric",
+        ArtifactCategory::Files => "File",
     }
 }
 

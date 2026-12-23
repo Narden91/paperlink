@@ -4,11 +4,11 @@ use std::io;
 use std::process::ExitCode;
 
 use clap::Parser;
-use paperlink::cli::{Cli, Commands, InitArgs, TemplateCommand};
+use paperlink::cli::{Cli, Commands, InitArgs, SelectArgs, TemplateCommand};
 use paperlink::config::CODE_DIR_ENV_VAR;
 use paperlink::error::PaperlinkError;
 use paperlink::init::{InitReport, run_init, run_link};
-use paperlink::interactive::{WizardOutcome, run_init_wizard};
+use paperlink::interactive::{SelectOutcome, WizardOutcome, run_init_wizard, run_select_wizard};
 use paperlink::status::{compute_status, enforce_status_check};
 use paperlink::sync::run_sync;
 use paperlink::templates::{list_templates, resolve_template, user_templates_dir};
@@ -70,6 +70,7 @@ fn run(cli: Cli) -> paperlink::Result<()> {
             }
             Ok(())
         }
+        Commands::Select(args) => run_select_cli(&args, &cwd, env_code_dir.as_deref()),
         Commands::Sync(args) => {
             let report = run_sync(&args, &cwd, env_code_dir.as_deref())?;
             if args.json {
@@ -224,6 +225,43 @@ fn run_interactive_cli(defaults: &InitArgs, cwd: &std::path::Path) -> paperlink:
     }
 }
 
+fn run_select_cli(
+    args: &SelectArgs,
+    cwd: &std::path::Path,
+    env_code_dir: Option<&str>,
+) -> paperlink::Result<()> {
+    let outcome = {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut reader = stdin.lock();
+        let mut writer = stdout.lock();
+        run_select_wizard(&mut reader, &mut writer, args, cwd, env_code_dir)?
+    };
+
+    match outcome {
+        SelectOutcome::Saved(done) => {
+            println!(
+                "Updated {} ({} figure(s), {} table(s), {} file(s), {} metric source(s)).",
+                done.sync_toml.display(),
+                done.figures,
+                done.tables,
+                done.files,
+                done.metric_sources
+            );
+            if let Some(sync_report) = done.sync {
+                println!("Sync completed ({} item(s)).", sync_report.actions.len());
+            } else {
+                println!("Next: cd {} && paperlink sync", done.paper_dir.display());
+            }
+            Ok(())
+        }
+        SelectOutcome::Cancelled => {
+            println!("Cancelled. sync.toml was not modified.");
+            Ok(())
+        }
+    }
+}
+
 fn print_init_report(report: &InitReport) {
     println!("Initialized manuscript at {}", report.paper_dir.display());
     println!("  local link: {}", report.local_config.display());
@@ -237,6 +275,9 @@ fn print_init_report(report: &InitReport) {
         println!("  kept:       {file}");
     }
     println!("Next: cd {} && paperlink sync", report.paper_dir.display());
+    println!(
+        "Tip:  run `paperlink select` inside the manuscript folder to pick files interactively."
+    );
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> paperlink::Result<()> {

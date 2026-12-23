@@ -4,13 +4,18 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use crate::cli::{InitArgs, SyncArgs};
+use crate::cli::{InitArgs, SelectArgs, SyncArgs};
 use crate::config::{
-    default_study_name, ensure_outside_code_dir_from, is_valid_single_dir_name,
-    strip_verbatim_prefix,
+    default_study_name, ensure_outside_code_dir_from, find_paper_root, is_valid_single_dir_name,
+    load_sync_config, resolve_code_dir_from, strip_verbatim_prefix, validate_relative_path,
+};
+use crate::discover::{
+    CandidateArtifact, apply_selection_to_config, default_dest_for_source,
+    discover_codebase_candidates, save_sync_config,
 };
 use crate::error::{PaperlinkError, Result};
 use crate::init::{InitReport, run_init};
+use crate::manifest::ArtifactCategory;
 use crate::sync::{SyncReport, run_sync};
 use crate::templates::list_templates;
 
@@ -200,6 +205,347 @@ pub fn run_init_wizard<R: BufRead, W: Write>(
         init,
         sync,
     })))
+}
+
+/// Output from a confirmed `paperlink select` session.
+#[derive(Debug, Clone)]
+pub struct SelectCompleted {
+    /// Manuscript directory whose `sync.toml` was updated.
+    pub paper_dir: PathBuf,
+    /// Path to the updated `sync.toml`.
+    pub sync_toml: PathBuf,
+    /// Number of selected figure rules.
+    pub figures: usize,
+    /// Number of selected table rules.
+    pub tables: usize,
+    /// Number of selected file rules.
+    pub files: usize,
+    /// Number of selected metric sources.
+    pub metric_sources: usize,
+    /// Optional sync report if the user chose to run `paperlink sync` immediately.
+    pub sync: Option<SyncReport>,
+}
+
+/// Result of executing [`run_select_wizard`].
+#[derive(Debug, Clone)]
+pub enum SelectOutcome {
+    /// User saved updated rules to `sync.toml` (and optionally ran `sync`).
+    Saved(Box<SelectCompleted>),
+    /// User exited without modifying `sync.toml`.
+    Cancelled,
+}
+
+/// Run the interactive `paperlink select` checklist for assisted `sync.toml` configuration.
+pub fn run_select_wizard<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    args: &SelectArgs,
+    cwd: &Path,
+    env_code_dir: Option<&str>,
+) -> Result<SelectOutcome> {
+    let paper_dir = find_paper_root(args.paper.as_deref(), cwd)?;
+    let cfg = load_sync_config(&paper_dir)?;
+    let canonical_code =
+        resolve_code_dir_from(&paper_dir, cwd, args.code.as_deref(), env_code_dir)?;
+    let clean_code = strip_verbatim_prefix(&canonical_code);
+
+    let mut discovery = discover_codebase_candidates(&canonical_code, &cfg, args.all_files)?;
+
+    writeln!(writer, "paperlink artifact selector").map_err(PaperlinkError::io_plain)?;
+    writeln!(writer, "  Manuscript: {}", paper_dir.display()).map_err(PaperlinkError::io_plain)?;
+    writeln!(writer, "  Codebase:   {}", clean_code.display()).map_err(PaperlinkError::io_plain)?;
+    if !discovery.preserved_globs.is_empty() {
+        writeln!(
+            writer,
+            "  Preserved glob rules: {}",
+            discovery.preserved_globs.len()
+        )
+        .map_err(PaperlinkError::io_plain)?;
+    }
+    if !discovery.preserved_csv_tables.is_empty() {
+        writeln!(
+            writer,
+            "  Preserved CSV tables: {}",
+            discovery.preserved_csv_tables.len()
+        )
+        .map_err(PaperlinkError::io_plain)?;
+    }
+    if discovery.truncated {
+        writeln!(
+            writer,
+            "  Note: scan capped at {} files; use filter or edit sync.toml directly for more.",
+            crate::discover::MAX_DISCOVERED_FILES
+        )
+        .map_err(PaperlinkError::io_plain)?;
+    }
+
+    let mut filter_query = String::new();
+
+    loop {
+        let visible_indices: Vec<usize> = discovery
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| matches_select_filter(item, &filter_query))
+            .map(|(idx, _)| idx)
+            .collect();
+
+        writeln!(writer).map_err(PaperlinkError::io_plain)?;
+        if !filter_query.is_empty() {
+            writeln!(
+                writer,
+                "Filter: `{filter_query}` ({}/{} shown)",
+                visible_indices.len(),
+                discovery.items.len()
+            )
+            .map_err(PaperlinkError::io_plain)?;
+        }
+
+        if visible_indices.is_empty() {
+            writeln!(
+                writer,
+                "  (no matching files; run `f` to clear filter or re-run with `--all-files`)"
+            )
+            .map_err(PaperlinkError::io_plain)?;
+        } else {
+            for (pos, &item_idx) in visible_indices.iter().enumerate() {
+                let item = &discovery.items[item_idx];
+                let mark = if item.selected { 'x' } else { ' ' };
+                let cat = short_category_tag(item.category);
+                if item.category == ArtifactCategory::Metrics {
+                    writeln!(
+                        writer,
+                        "  {:>3}. [{mark}] {cat:<4} {}",
+                        pos + 1,
+                        item.source_rel
+                    )
+                    .map_err(PaperlinkError::io_plain)?;
+                } else {
+                    writeln!(
+                        writer,
+                        "  {:>3}. [{mark}] {cat:<4} {} -> {}",
+                        pos + 1,
+                        item.source_rel,
+                        item.dest
+                    )
+                    .map_err(PaperlinkError::io_plain)?;
+                }
+            }
+        }
+
+        let selected_count = discovery.items.iter().filter(|i| i.selected).count();
+        writeln!(
+            writer,
+            "\nSelected: {selected_count}/{} | Commands: numbers/ranges (1 3-5), a=all, n=none, f [query], c <n> <fig|tab|met|file>, d <n> <dest>, s=save, q=quit",
+            discovery.items.len()
+        )
+        .map_err(PaperlinkError::io_plain)?;
+        write!(writer, "select> ").map_err(PaperlinkError::io_plain)?;
+        writer.flush().map_err(PaperlinkError::io_plain)?;
+
+        let line = read_single_line(reader)?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "q" | "quit" | "exit") {
+            return Ok(SelectOutcome::Cancelled);
+        }
+        if matches!(lower.as_str(), "a" | "all") {
+            for &idx in &visible_indices {
+                discovery.items[idx].selected = true;
+            }
+            continue;
+        }
+        if matches!(lower.as_str(), "n" | "none") {
+            for &idx in &visible_indices {
+                discovery.items[idx].selected = false;
+            }
+            continue;
+        }
+        if lower == "clear" || lower == "f" || lower == "filter" {
+            filter_query.clear();
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("f ")
+            .or_else(|| trimmed.strip_prefix("filter "))
+        {
+            filter_query = rest.trim().to_owned();
+            continue;
+        }
+        if matches!(lower.as_str(), "s" | "save" | "done") {
+            match apply_selection_to_config(&cfg, &discovery.items) {
+                Ok(updated) => {
+                    let sync_toml = save_sync_config(&paper_dir, &canonical_code, &updated)?;
+                    writeln!(writer, "Saved {}", sync_toml.display())
+                        .map_err(PaperlinkError::io_plain)?;
+                    let sync = if prompt_yes_no(reader, writer, "Run `paperlink sync` now?", true)?
+                    {
+                        let sync_args = SyncArgs {
+                            paper: Some(paper_dir.clone()),
+                            code: args.code.clone(),
+                            dry_run: false,
+                            strict: false,
+                            no_prune: false,
+                            json: false,
+                        };
+                        Some(run_sync(&sync_args, cwd, env_code_dir)?)
+                    } else {
+                        None
+                    };
+
+                    return Ok(SelectOutcome::Saved(Box::new(SelectCompleted {
+                        paper_dir,
+                        sync_toml,
+                        figures: updated.figures.len(),
+                        tables: updated.tables.len(),
+                        files: updated.files.len(),
+                        metric_sources: updated.metrics.sources.len(),
+                        sync,
+                    })));
+                }
+                Err(err) => {
+                    writeln!(writer, "  Cannot save: {err}").map_err(PaperlinkError::io_plain)?;
+                    continue;
+                }
+            }
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("c ")
+            .or_else(|| trimmed.strip_prefix("cat "))
+        {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() == 2 {
+                if let (Ok(num), Some(cat)) =
+                    (parts[0].parse::<usize>(), parse_category_alias(parts[1]))
+                {
+                    if num >= 1 && num <= visible_indices.len() {
+                        let item = &mut discovery.items[visible_indices[num - 1]];
+                        item.category = cat;
+                        if cat == ArtifactCategory::Metrics {
+                            item.dest.clear();
+                        } else if item.dest.is_empty() {
+                            item.dest = default_dest_for_source(&item.source_rel);
+                        }
+                        continue;
+                    }
+                }
+            }
+            writeln!(writer, "  Usage: c <number> <fig|tab|met|file>")
+                .map_err(PaperlinkError::io_plain)?;
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("d ")
+            .or_else(|| trimmed.strip_prefix("dest "))
+        {
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            if let (Some(num_s), Some(dest_s)) = (parts.next(), parts.next()) {
+                let dest_trimmed = dest_s.trim();
+                if let Ok(num) = num_s.parse::<usize>() {
+                    if num >= 1 && num <= visible_indices.len() && !dest_trimmed.is_empty() {
+                        match validate_relative_path(Path::new(dest_trimmed)) {
+                            Ok(clean) if !clean.as_os_str().is_empty() => {
+                                let item = &mut discovery.items[visible_indices[num - 1]];
+                                if item.category == ArtifactCategory::Metrics {
+                                    writeln!(
+                                        writer,
+                                        "  Metrics sources do not take a custom destination (change category first)."
+                                    )
+                                    .map_err(PaperlinkError::io_plain)?;
+                                } else {
+                                    item.dest = crate::config::path_to_slash_string(&clean);
+                                }
+                                continue;
+                            }
+                            Ok(_) | Err(_) => {
+                                writeln!(writer, "  Invalid destination path `{dest_trimmed}`.")
+                                    .map_err(PaperlinkError::io_plain)?;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            writeln!(writer, "  Usage: d <number> <relative_dest>")
+                .map_err(PaperlinkError::io_plain)?;
+            continue;
+        }
+        if let Some(indices) = parse_index_tokens(trimmed, visible_indices.len()) {
+            for pos in indices {
+                let item = &mut discovery.items[visible_indices[pos]];
+                item.selected = !item.selected;
+            }
+            continue;
+        }
+
+        writeln!(
+            writer,
+            "  Unrecognized command `{trimmed}`. Enter item numbers (e.g. `1 3-5`), `s` to save, or `q` to quit."
+        )
+        .map_err(PaperlinkError::io_plain)?;
+    }
+}
+
+fn matches_select_filter(item: &CandidateArtifact, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    item.source_rel.to_ascii_lowercase().contains(&q)
+        || item.category.as_str().contains(&q)
+        || item.dest.to_ascii_lowercase().contains(&q)
+}
+
+const fn short_category_tag(cat: ArtifactCategory) -> &'static str {
+    match cat {
+        ArtifactCategory::Figures => "FIG",
+        ArtifactCategory::Tables => "TAB",
+        ArtifactCategory::Files => "FILE",
+        ArtifactCategory::Metrics => "MET",
+    }
+}
+
+fn parse_category_alias(raw: &str) -> Option<ArtifactCategory> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fig" | "figs" | "figure" | "figures" => Some(ArtifactCategory::Figures),
+        "tab" | "tabs" | "table" | "tables" => Some(ArtifactCategory::Tables),
+        "met" | "metric" | "metrics" => Some(ArtifactCategory::Metrics),
+        "file" | "files" => Some(ArtifactCategory::Files),
+        _ => None,
+    }
+}
+
+fn parse_index_tokens(raw: &str, max_len: usize) -> Option<Vec<usize>> {
+    if max_len == 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for token in raw.split(|c: char| c.is_whitespace() || c == ',') {
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            let start: usize = start_s.parse().ok()?;
+            let end: usize = end_s.parse().ok()?;
+            if start == 0 || end < start || end > max_len {
+                return None;
+            }
+            for n in start..=end {
+                out.push(n - 1);
+            }
+        } else {
+            let n: usize = token.parse().ok()?;
+            if n == 0 || n > max_len {
+                return None;
+            }
+            out.push(n - 1);
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn prompt_code_dir<R: BufRead, W: Write>(
@@ -499,5 +845,49 @@ mod tests {
 
         assert!(matches!(outcome, WizardOutcome::Cancelled));
         assert!(!root.path().join("bio-study-paper").exists());
+    }
+
+    #[test]
+    fn select_wizard_toggles_items_saves_sync_toml_and_syncs() {
+        let root = TempDir::new().unwrap();
+        let code = root.path().join("study-code");
+        let paper = root.path().join("study-paper");
+        fs::create_dir_all(code.join("outputs")).unwrap();
+        fs::write(code.join("outputs/roc.pdf"), b"%PDF-roc").unwrap();
+        fs::write(code.join("outputs/metrics.json"), r#"{"auroc": 0.91}"#).unwrap();
+
+        let init_args = InitArgs {
+            code_dir: code.clone(),
+            paper: Some(paper.clone()),
+            template: "latex-article".to_owned(),
+            name: Some("study".to_owned()),
+            no_git: true,
+            no_workspace: true,
+            force: false,
+            interactive: false,
+        };
+        let _ = run_init(&init_args, Some(root.path())).unwrap();
+
+        // Toggle all visible items (metrics.json & roc.pdf), save, and confirm sync.
+        let input = b"1-2\ns\ny\n";
+        let mut reader = Cursor::new(input.as_slice());
+        let mut output = Vec::new();
+        let select_args = SelectArgs {
+            paper: Some(paper.clone()),
+            code: None,
+            all_files: false,
+        };
+
+        let outcome =
+            run_select_wizard(&mut reader, &mut output, &select_args, root.path(), None).unwrap();
+        let SelectOutcome::Saved(done) = outcome else {
+            panic!("expected saved select outcome");
+        };
+        assert_eq!(done.figures, 1);
+        assert_eq!(done.metric_sources, 1);
+        assert!(done.sync.is_some());
+        assert!(paper.join("generated/figures/roc.pdf").is_file());
+        let tex = fs::read_to_string(paper.join("generated/results.tex")).unwrap();
+        assert!(tex.contains(r"\defres{auroc}{0.91}"));
     }
 }
