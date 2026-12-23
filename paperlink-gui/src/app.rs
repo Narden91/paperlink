@@ -156,7 +156,30 @@ impl PaperlinkApp {
     ) {
         self.manage_form = form;
         self.manage_overview = overview;
+        self.selector.reset();
         self.last_result = result;
+    }
+
+    /// Populate the Select Artifacts card directly for deterministic documentation screenshots.
+    pub fn load_selector_preview_state(
+        &mut self,
+        paper_dir: PathBuf,
+        code_dir: PathBuf,
+        items: Vec<CandidateArtifact>,
+        preserved_globs: Vec<(ArtifactCategory, String, String)>,
+        preserved_csv_tables: Vec<String>,
+        dirty: bool,
+    ) {
+        self.selector.scanned_paper_dir = Some(paper_dir);
+        self.selector.scanned_code_dir = Some(code_dir);
+        self.selector.items = items;
+        self.selector.preserved_globs = preserved_globs;
+        self.selector.preserved_csv_tables = preserved_csv_tables;
+        self.selector.truncated = false;
+        self.selector.dirty = dirty;
+        self.selector.filter.clear();
+        self.selector.category = CategoryFilter::All;
+        self.selector.error = None;
     }
 
     fn refresh_create_preview(&mut self, ctx: &egui::Context) {
@@ -1108,6 +1131,7 @@ impl PaperlinkApp {
                 .stroke(Stroke::new(1.0, palette.border))
                 .inner_margin(Margin::symmetric(8, 6))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     if visible_indices.is_empty() {
                         ui.label(
                             RichText::new("No matching files in codebase.")

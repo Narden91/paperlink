@@ -1,6 +1,6 @@
-# `sync.toml` and `MANIFEST.json` Reference
+# `sync.toml` and `MANIFEST.json` reference
 
-## `sync.toml` Full Schema
+## Full `sync.toml` schema
 
 ```toml
 schema_version = 1
@@ -52,21 +52,28 @@ thousands = ","            # 12400 -> "12,400"
 scientific = true          # 0.00023 -> "\ensuremath{2.3 \times 10^{-4}}" / "2.3e-4"
 decimals = 1
 
+[metrics.format.error_rate]
+scientific = true          # 0.00023 -> "\ensuremath{2.3 \times 10^{-2}}\%" / "2.3e-2%"
+percent = true
+decimals = 1
+
 [metrics.format.raw_formula]
 raw = true                 # Skip LaTeX escaping for trusted math expressions
 ```
 
-## Validation Constraints
+## Validation rules
 
-- **Allowed metric key characters**: ASCII alphanumeric plus `_`, `-`, `.`.
-- **Duplicate metric keys**: Rejected across all metric sources and CSV tables.
-- **Plain `.csv` in `metrics.sources`**: Must have 2 columns (`key,value`). Optional header (`key,value`, `metric,value`, `name,value`, or `*,val`) is skipped.
-- **Reserved destinations**: `MANIFEST.json`, `metrics.latex_file`, and `metrics.typst_file` cannot collide with `[figures]`, `[tables]`, `[files]`, or each other.
-- **Path safety**: Source paths must canonicalize inside `code_dir` (symlinks escaping `code_dir` are rejected). Destination paths reject `..`, absolute roots, drive prefixes, and symlinks inside `output.dir`.
+- Allowed metric key characters: ASCII alphanumeric plus `_`, `-`, and `.`.
+- Duplicate metric keys fail across all metric sources and CSV tables.
+- Plain `.csv` files in `metrics.sources` must have 2 columns (`key,value`). Optional header rows (`key,value`, `metric,value`, `name,value`, or `*,val`) are skipped.
+- Reserved destinations (`MANIFEST.json`, `metrics.latex_file`, `metrics.typst_file`) and destination paths across `[figures]`, `[tables]`, and `[files]` reject case-insensitive collisions on every OS.
+- Source paths must resolve to regular files inside `code_dir`; symlinks or junctions escaping `code_dir` are rejected. Destination paths reject `..`, absolute roots, drive prefixes, and symlinks inside `output.dir`.
 
-## LaTeX and Typst Usage
+## LaTeX and Typst usage
 
-### LaTeX (`main.tex` / `sections/*.tex`)
+### LaTeX (`main.tex` and `sections/*.tex`)
+
+`paperlink verify` scans `\res{key}`, `\includegraphics[...]{path}`, `\input{path}`, and `\include{path}` while skipping `%` comments.
 
 ```latex
 \IfFileExists{generated/results.tex}{\input{generated/results.tex}}{}
@@ -76,7 +83,9 @@ We evaluated \res{n_samples} subjects (AUROC \res{test_auroc}).
 \input{generated/tables/tab_main}
 ```
 
-### Typst (`main.typ`)
+### Typst (`main.typ` and subdirectories)
+
+`paperlink verify` scans `#res("key")`, `results.at("key")`, `results.<key>`, `#image(...)`, `#import "..."`, and `#include "..."`. It resolves both project-root paths (`/generated/...`) and file-relative paths (`../generated/...`), while skipping `//` comments, nested `/* ... */` comments, raw backtick blocks, and code string literals.
 
 ```typst
 #import "generated/results.typ": results, res
@@ -85,7 +94,7 @@ We evaluated #res("n_samples") subjects (AUROC #results.test_auroc).
 #image("generated/figures/fig_roc.pdf", width: 85%)
 ```
 
-## `MANIFEST.json` Fields
+## `MANIFEST.json` fields
 
 - `schema_version`: `1`
 - `paperlink_version`: binary version string

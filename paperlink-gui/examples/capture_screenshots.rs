@@ -1,14 +1,16 @@
 #![forbid(unsafe_code)]
 
-//! Captures clean Light (Create tab) and Dark (Manage tab) screenshots of `paperlink-gui`
-//! directly from the `egui` framebuffer into `docs/screenshots/`.
+//! Captures Light (Create tab) and Dark (Select Artifacts + Manage Sync) screenshots of
+//! `paperlink-gui` directly from the `egui` framebuffer into `docs/screenshots/`.
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui;
+use paperlink::discover::CandidateArtifact;
 use paperlink::git::GitMetadata;
+use paperlink::manifest::ArtifactCategory;
 use paperlink_gui::actions::{
     CreateForm, CreatePreview, LogLine, ManageForm, ManuscriptOverview, TaskResult,
 };
@@ -18,6 +20,8 @@ use paperlink_gui::app::{ActiveTab, PaperlinkApp};
 enum CaptureStage {
     RenderCreateLight(u8),
     WaitCreateLight,
+    RenderSelectDark(u8),
+    WaitSelectDark,
     RenderManageDark(u8),
     WaitManageDark,
     Done,
@@ -71,7 +75,29 @@ impl eframe::App for CaptureHarness {
                 if let Some(img) = captured {
                     save_color_image(&self.out_dir.join("gui-create-light.png"), &img);
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                        780.0, 540.0,
+                        780.0, 680.0,
+                    )));
+                    apply_select_scene(&mut self.app, ctx);
+                    self.stage = CaptureStage::RenderSelectDark(0);
+                }
+                ctx.request_repaint();
+            }
+            CaptureStage::RenderSelectDark(n) => {
+                if n >= 4 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                        egui::UserData::default(),
+                    ));
+                    self.stage = CaptureStage::WaitSelectDark;
+                } else {
+                    self.stage = CaptureStage::RenderSelectDark(n + 1);
+                }
+                ctx.request_repaint();
+            }
+            CaptureStage::WaitSelectDark => {
+                if let Some(img) = captured {
+                    save_color_image(&self.out_dir.join("gui-select-dark.png"), &img);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        780.0, 650.0,
                     )));
                     apply_manage_scene(&mut self.app, ctx);
                     self.stage = CaptureStage::RenderManageDark(0);
@@ -136,8 +162,7 @@ fn apply_create_scene(app: &mut PaperlinkApp, ctx: &egui::Context) {
     app.load_create_preview_state(form, preview);
 }
 
-fn apply_manage_scene(app: &mut PaperlinkApp, ctx: &egui::Context) {
-    app.set_appearance(ctx, ActiveTab::Manage, true);
+fn demo_manage_base() -> (ManageForm, ManuscriptOverview) {
     let form = ManageForm {
         paper_dir: "/workspace/cardiac-ml-paper".to_owned(),
         sync_strict: true,
@@ -156,6 +181,72 @@ fn apply_manage_scene(app: &mut PaperlinkApp, ctx: &egui::Context) {
         metric_sources_count: 2,
         error: None,
     };
+    (form, overview)
+}
+
+fn apply_select_scene(app: &mut PaperlinkApp, ctx: &egui::Context) {
+    app.set_appearance(ctx, ActiveTab::Manage, true);
+    let (form, overview) = demo_manage_base();
+    app.load_manage_preview_state(form, overview, None);
+    let items = vec![
+        CandidateArtifact {
+            source_rel: "outputs/roc_curve.pdf".to_owned(),
+            category: ArtifactCategory::Figures,
+            dest: "fig_roc.pdf".to_owned(),
+            selected: true,
+            bytes: 48_210,
+            in_output_dir: true,
+        },
+        CandidateArtifact {
+            source_rel: "outputs/main_table.tex".to_owned(),
+            category: ArtifactCategory::Tables,
+            dest: "tab_main.tex".to_owned(),
+            selected: true,
+            bytes: 2_048,
+            in_output_dir: true,
+        },
+        CandidateArtifact {
+            source_rel: "outputs/metrics.json".to_owned(),
+            category: ArtifactCategory::Metrics,
+            dest: String::new(),
+            selected: true,
+            bytes: 512,
+            in_output_dir: true,
+        },
+        CandidateArtifact {
+            source_rel: "outputs/hyperparams.json".to_owned(),
+            category: ArtifactCategory::Files,
+            dest: "hyperparams.json".to_owned(),
+            selected: true,
+            bytes: 840,
+            in_output_dir: true,
+        },
+        CandidateArtifact {
+            source_rel: "outputs/debug_scatter.png".to_owned(),
+            category: ArtifactCategory::Figures,
+            dest: "debug_scatter.png".to_owned(),
+            selected: false,
+            bytes: 120_400,
+            in_output_dir: true,
+        },
+    ];
+    app.load_selector_preview_state(
+        PathBuf::from("/workspace/cardiac-ml-paper"),
+        PathBuf::from("/workspace/cardiac-ml"),
+        items,
+        vec![(
+            ArtifactCategory::Figures,
+            "outputs/ablation/*.pdf".to_owned(),
+            "ablation/".to_owned(),
+        )],
+        vec!["outputs/cohorts.csv".to_owned()],
+        true,
+    );
+}
+
+fn apply_manage_scene(app: &mut PaperlinkApp, ctx: &egui::Context) {
+    app.set_appearance(ctx, ActiveTab::Manage, true);
+    let (form, overview) = demo_manage_base();
     let result = TaskResult {
         ok: true,
         headline: "Sync complete — verified clean Git commit a1b2c3d4".to_owned(),
@@ -181,7 +272,11 @@ fn save_color_image(path: &std::path::Path, img: &egui::ColorImage) {
     }
     let width = u32::try_from(img.width()).unwrap_or(1);
     let height = u32::try_from(img.height()).unwrap_or(1);
-    let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+    let rgba: Vec<u8> = img
+        .pixels
+        .iter()
+        .flat_map(egui::Color32::to_array)
+        .collect();
     if let Some(buf) = image::RgbaImage::from_raw(width, height, rgba) {
         let _ = buf.save(path);
     }
@@ -190,8 +285,10 @@ fn save_color_image(path: &std::path::Path, img: &egui::ColorImage) {
 fn main() -> eframe::Result {
     let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .map(|p| p.join("docs").join("screenshots"))
-        .unwrap_or_else(|| PathBuf::from("docs/screenshots"));
+        .map_or_else(
+            || PathBuf::from("docs/screenshots"),
+            |p| p.join("docs").join("screenshots"),
+        );
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

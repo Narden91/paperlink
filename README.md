@@ -1,26 +1,10 @@
-<div align="center">
-
 # paperlink
 
-**Link a read-only scientific research codebase to a separate LaTeX or Typst manuscript repository.**
+`paperlink` connects a scientific research codebase to a separate LaTeX or Typst manuscript repository without modifying the codebase. It copies declared figures, tables, and data files into `<paper_dir>/generated/`, generates deterministic LaTeX (`\res{key}`) and Typst (`#res("key")`) macros from JSON, TOML, or CSV metrics, and records source Git commits and SHA-256 hashes in `generated/MANIFEST.json`.
 
-*Zero files added to your code repo. Cryptographic SHA-256 provenance. Single-binary CLI, interactive wizard, native Linux & Windows desktop app, and ready-to-use LLM agent skills.*
+Both the CLI (`paperlink`) and the Linux/Windows desktop app (`paperlink-gui`) include an assisted selector (`paperlink select` / **Select Artifacts**) so you can scan a codebase and check or uncheck files instead of typing every path into `sync.toml` by hand.
 
-[![Rust MSRV](https://img.shields.io/badge/Rust-1.85%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Unsafe Forbidden](https://img.shields.io/badge/unsafe-forbidden-24794e)](#core-guarantees)
-[![Targets](https://img.shields.io/badge/Manuscripts-LaTeX%20%7C%20Typst-1c5cb0)](#quick-start)
-[![Desktop App](https://img.shields.io/badge/Desktop%20App-Linux%20%7C%20Windows-3b82f6)](#desktop-app-linux--windows)
-[![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue)](LICENSE-MIT)
-
-[Desktop App](#desktop-app-linux--windows) · [Quick Start](#quick-start) · [LLM Agent Skills](#llm-agent-skills) · [CLI Reference](#cli-reference) · [Configuration](#configuration) · [Guarantees](#core-guarantees)
-
-</div>
-
----
-
-## How It Works
-
-`paperlink` pulls declared figures, tables, data files, and scalar metrics from your research codebase into `<paper_dir>/generated/`, generates deterministic LaTeX (`\res{key}`) and Typst (`#res("key")`) macros, and records exact Git commit SHAs and SHA-256 digests in `generated/MANIFEST.json`.
+## How it works
 
 ```mermaid
 flowchart LR
@@ -33,159 +17,117 @@ flowchart LR
     Res --> Build
 ```
 
----
+## Desktop app (Linux and Windows)
 
-## Desktop App (Linux & Windows)
-
-Use **`paperlink-gui`** for visual setup with native OS folder pickers (Win32 on Windows, `xdg-desktop-portal` on Linux), live path previews, Light & Dark modes, and one-click `Sync`, `Status`, `Verify`, and `Link`.
+`paperlink-gui` uses native folder dialogs (Win32 on Windows, `xdg-desktop-portal` on Linux), runs codebase scans and Git checks on background threads, and switches between light and dark themes.
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/gui-create-light.png" alt="paperlink-gui Create Manuscript tab in Light mode" />
-      <p align="center"><sub><strong>Create Manuscript (Light Mode)</strong> — Browse codebase &amp; destination folders, preview exact output paths, and pick a LaTeX or Typst template.</sub></p>
+      <img src="docs/screenshots/gui-create-light.png" alt="Create Manuscript tab in light mode" />
+      <p align="center"><sub><b>Create Manuscript (light):</b> choose the codebase, destination folder, and LaTeX or Typst template with a live path preview.</sub></p>
     </td>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/gui-manage-dark.png" alt="paperlink-gui Manage Manuscript tab in Dark mode" />
-      <p align="center"><sub><strong>Manage Manuscript (Dark Mode)</strong> — Inspect linked rules, run <code>Sync</code>, <code>Status</code>, <code>Verify</code>, or re-link a local checkout with color-coded logs.</sub></p>
+      <img src="docs/screenshots/gui-select-dark.png" alt="Select Artifacts panel in dark mode" />
+      <p align="center"><sub><b>Select Artifacts (dark):</b> scan the codebase read-only, check or uncheck files, pick categories or destinations, then save and sync.</sub></p>
     </td>
   </tr>
 </table>
 
----
-
-## Why `paperlink`?
-
-| | Capability | What It Gives You |
-| :--- | :--- | :--- |
-| **Read-Only Codebase** | Zero writes inside `code_dir` | Keeps experiment repositories clean—no manuscript files, hooks, or Git locks (`GIT_OPTIONAL_LOCKS=0`). |
-| **Zero Hardcoded Numbers** | JSON, TOML, CSV → `\res{}` / `res()` | Format decimals, percentages, thousands separators, and scientific notation once in `sync.toml`. |
-| **Tamper-Evident Provenance** | `generated/MANIFEST.json` | Records source Git commit, sanitized remote URL, and streaming 64 KiB SHA-256 digest per file. |
-| **Standalone CI Checks** | `paperlink verify --strict` | Runs in CI or on co-author machines **without** `code_dir` on disk; detects manual edits and broken keys. |
-| **Fast Incremental Sync** | Hash-checked atomic writes | Skips unchanged files so `latexmk` and `typst` keep build caches warm; prunes stale files cleanly. |
-| **Agent-Ready Design** | `--json` output + bundled `skills/` | Structured JSON diagnostics and exit codes (`0`/`1`/`2`/`3`) built for automated coding agents. |
-
----
+<p align="center">
+  <img src="docs/screenshots/gui-manage-dark.png" alt="Manage Manuscript tab with sync output log in dark mode" width="660" />
+  <br />
+  <sub><b>Manage Manuscript (dark):</b> run <code>Sync</code>, <code>Status</code>, <code>Verify</code>, or <code>Link Codebase</code> with color-coded logs.</sub>
+</p>
 
 ## Installation
 
-Requires Rust **1.85+** (`edition = "2024"`). Prebuilt binaries (including `paperlink`, `paperlink-gui`, and `skills/`) are also packaged on GitHub Releases for tagged `v*.*.*` versions.
+Building from source requires Rust 1.85 or newer (`edition = "2024"`). Prebuilt archives for tagged `v*.*.*` releases also include `paperlink`, `paperlink-gui` (Linux and Windows), and the `skills/` directory.
 
 ```sh
-# Install the single-binary CLI (zero C dependencies)
+# CLI binary (zero C dependencies)
 cargo install --path .
 
-# Install the Linux & Windows desktop app
+# Linux and Windows desktop app
 cargo install --path paperlink-gui
 ```
 
----
+## Quick start
 
-## Quick Start
-
-### 1. Desktop App (Easiest)
+### Desktop app
 
 ```sh
 cargo run --release -p paperlink-gui
-# or launch the installed `paperlink-gui` binary directly
 ```
 
-1. Select your **Research Codebase** folder.
-2. Select the **Manuscript Destination** folder where the new manuscript directory will be created.
-3. Choose a **Manuscript Template** (`latex-article`, `typst-article`, or a custom user template) and click **Create Manuscript**.
+1. Open **Create Manuscript**, pick your research codebase and destination parent folder, choose `latex-article` or `typst-article`, and click **Create Manuscript**.
+2. Click **Open in Manage Tab**. The app scans the codebase read-only and lists candidate figures, tables, metrics, and files.
+3. Check the files you want, adjust categories or output names if needed, and click **Save & Sync**.
 
-### 2. Interactive CLI Wizard
+### Guided CLI
 
 ```sh
 paperlink wizard
-# equivalent to: paperlink init --interactive
+cd <your-paper-dir>
+paperlink select
 ```
 
-Prompts step-by-step for codebase folder, destination parent folder, manuscript folder name, template number, Git/workspace options, and optional initial sync.
+`paperlink wizard` prompts for folders, template, Git setup, and VS Code workspace generation. `paperlink select` scans the linked codebase and lets you toggle files, change categories, rename destinations, save `sync.toml`, and run `sync`.
 
-### 3. Scriptable CLI
+### Scriptable CLI
 
 ```sh
-# 1. Create a sibling manuscript attached to an existing codebase
+# 1. Create a sibling manuscript repo linked to an existing codebase
 paperlink init ../my-study --template latex-article   # or: typst-article
 
-# 2. Edit my-study-paper/sync.toml, then pull artifacts & macros
+# 2. Pick artifacts interactively (or edit sync.toml directly), then sync
 cd my-study-paper
+paperlink select
 paperlink sync --strict
 
-# 3. Check drift against code_dir, or verify standalone in CI
+# 3. Check drift against code_dir, or verify standalone in CI without code_dir
 paperlink status --check
 paperlink verify --strict
 
-# 4. Watch code_dir and re-sync automatically while running experiments
+# 4. Watch sync.toml and source directories while experiments run
 paperlink watch --debounce-ms 300
 ```
 
----
+## CLI reference
 
-## LLM Agent Skills
-
-`paperlink` includes portable `SKILL.md` packages in [`skills/`](skills/) (compatible with **Antigravity**, **Claude Code**, **Codex**, **Cursor**, and **Gemini CLI**) plus a repository guide in [`AGENTS.md`](AGENTS.md).
-
-| Skill / Guide | Path | Purpose |
-| :--- | :--- | :--- |
-| **`paperlink`** | [`skills/paperlink/SKILL.md`](skills/paperlink/SKILL.md) | Operate CLI commands, edit `sync.toml` (with progressive-disclosure [`references/sync-toml-schema.md`](skills/paperlink/references/sync-toml-schema.md)), read `--json` output, and resolve exit code `3`. |
-| **`paperlink-sync`** | [`skills/paperlink-sync/SKILL.md`](skills/paperlink-sync/SKILL.md) | Sync new experiment figures/metrics into LaTeX or Typst prose using `\res{}` / `#res()` with zero hardcoded numbers and strict verification. |
-| **`AGENTS.md`** | [`AGENTS.md`](AGENTS.md) | Architecture map, invariants, MSRV 1.85 constraints, and workspace checks for agents developing `paperlink` itself. |
-
-### Installing the Skills
-
-Copy the skill folders into your agent's global or project skills directory:
-
-```sh
-# Global skills folder (example for .agents/skills)
-cp -r skills/paperlink skills/paperlink-sync ~/.agents/skills/
-
-# Or project-local inside a manuscript repository
-mkdir -p .agents/skills
-cp -r /path/to/paperlink/skills/* .agents/skills/
-```
-
-Release archives (`paperlink-v*.tar.gz` / `.zip`) include the `skills/` folder directly alongside the binaries.
-
----
-
-## CLI Reference
-
-| Command | Summary |
+| Command | Action |
 | :--- | :--- |
-| `paperlink wizard [CODE_DIR]` | Guided interactive setup for codebase folder, manuscript destination, and template. |
-| `paperlink init [CODE_DIR]` | Create sibling manuscript repo, `.paperlink.local.toml`, and `.code-workspace` (`-i` for interactive). |
-| `paperlink link <CODE_DIR>` | Point `.paperlink.local.toml` in an existing manuscript repo at a local codebase checkout. |
-| `paperlink sync` | Copy figures/tables/files, render `results.tex`/`results.typ`, prune stale outputs, update `MANIFEST.json`. |
-| `paperlink status` | Classify Git and artifact drift (`--check` exits `3` on drift, `--json` prints structured output). |
-| `paperlink verify` | Check manifest SHA-256 hashes and comment-aware `.tex`/`.typ` macro and asset references without `code_dir`. |
-| `paperlink watch` | Watch `sync.toml` and source parent directories with debounced re-sync and clean `Ctrl-C` exit (`0`). |
-| `paperlink template <list\|path\|show>` | List built-in & user templates, print the user template directory, or show files in a template. |
+| `paperlink wizard [CODE_DIR]` | Interactive setup for codebase path, manuscript destination, and template. |
+| `paperlink init [CODE_DIR]` | Create sibling manuscript repo, `.paperlink.local.toml`, and `.code-workspace` (`-i` runs the wizard). |
+| `paperlink link <CODE_DIR>` | Update `.paperlink.local.toml` in an existing manuscript repo to point at a local checkout. |
+| `paperlink select` | Scan `code_dir` read-only and toggle figures, tables, files, and metrics in `sync.toml` (`--all-files` shows every extension). |
+| `paperlink sync` | Copy declared assets, write `results.tex` / `results.typ`, prune stale generated files, and update `MANIFEST.json`. |
+| `paperlink status` | Compare `code_dir`, `sync.toml`, and `MANIFEST.json` (`--check` exits `3` on drift; `--json` writes JSON). |
+| `paperlink verify` | Check manifest SHA-256 hashes and `.tex` / `.typ` macro and asset references without `code_dir` on disk. |
+| `paperlink watch` | Watch `sync.toml` and source parent directories with debounced re-sync; `Ctrl-C` exits `0`. |
+| `paperlink template <list\|path\|show>` | List built-in and user templates, print the user template directory, or list files in one template. |
 
-`code_dir` resolution order: `--code <DIR>` > `PAPERLINK_CODE_DIR` > `.paperlink.local.toml`.
+`code_dir` resolution order: `--code <DIR>`, then `PAPERLINK_CODE_DIR`, then `.paperlink.local.toml`.
 
-### Exit Codes
+### Exit codes
 
 | Code | Meaning |
 | :---: | :--- |
-| **`0`** | Success; no drift or verification failures. |
-| **`1`** | Operational error (I/O, invalid config/metrics, missing source, destination collision, path traversal). |
-| **`2`** | Invalid CLI arguments (returned by `clap`). |
-| **`3`** | Policy or verification failure (`sync --strict` on dirty/unborn/non-Git repo, `status --check` drift, `verify` failure). |
-
----
+| `0` | Command succeeded with no drift or verification errors. |
+| `1` | Operational error (I/O, invalid config or metrics, missing source, destination collision, path traversal). |
+| `2` | Invalid CLI arguments (returned by `clap`). |
+| `3` | Policy or check failure (`sync --strict` on dirty, unborn, or non-Git `code_dir`; `status --check` drift; `verify` failure). |
 
 ## Configuration
 
 <details>
-<summary><strong>Full <code>sync.toml</code> Example (Figures, Globs, Tables, Files, JSON/TOML/CSV Metrics &amp; Formatting)</strong></summary>
+<summary>Full <code>sync.toml</code> example</summary>
 
 ```toml
 schema_version = 1
 
 [output]
-dir = "generated"          # relative path inside paper_dir
+dir = "generated"          # relative directory inside paper_dir
 target = "both"            # "latex" | "typst" | "both"
 prune = true               # remove stale files inside output.dir
 
@@ -223,28 +165,35 @@ thousands = ","            # 12400 -> "12,400"
 [metrics.format.p_value]
 scientific = true          # 0.00023 -> "\ensuremath{2.3 \times 10^{-4}}" / "2.3e-4"
 decimals = 1
+
+[metrics.format.error_rate]
+scientific = true          # 0.00023 -> "\ensuremath{2.3 \times 10^{-2}}\%" / "2.3e-2%"
+percent = true
+decimals = 1
 ```
 
 </details>
 
 <details>
-<summary><strong>Generated Outputs (<code>results.tex</code>, <code>results.typ</code>, <code>MANIFEST.json</code>)</strong></summary>
+<summary>Generated outputs (<code>results.tex</code>, <code>results.typ</code>, <code>MANIFEST.json</code>)</summary>
 
-**`generated/results.tex`**
+`generated/results.tex`
 ```latex
 % Auto-generated by paperlink 0.1.0 — do not edit manually.
 % Source commit: a1b2c3d4 (clean)
+\defres{error_rate}{\ensuremath{2.3 \times 10^{-2}}\%}
 \defres{n_samples}{12,400}
 \defres{p_value}{\ensuremath{2.3 \times 10^{-4}}}
 \defres{test_auroc}{0.914}
 \defres{train_accuracy}{94.2\%}
 ```
 
-**`generated/results.typ`**
+`generated/results.typ`
 ```typst
 // Auto-generated by paperlink 0.1.0 — do not edit manually.
 // Source commit: a1b2c3d4 (clean)
 #let results = (
+  error_rate: "2.3e-2%",
   n_samples: "12,400",
   p_value: "2.3e-4",
   test_auroc: "0.914",
@@ -260,7 +209,7 @@ decimals = 1
 }
 ```
 
-**`generated/MANIFEST.json`**
+`generated/MANIFEST.json`
 ```json
 {
   "schema_version": 1,
@@ -292,20 +241,30 @@ decimals = 1
 
 </details>
 
----
+## Agent skills
 
-## Core Guarantees
+The repository includes `SKILL.md` folders in [`skills/`](skills/) for Antigravity, Claude Code, Codex, Cursor, and Gemini CLI, plus [`AGENTS.md`](AGENTS.md) for contributors working on `paperlink`.
 
-1. **Zero writes in `code_dir`**: No command creates, edits, locks, or deletes files inside the research codebase.
-2. **Scoped writes during `sync`**: Writes only inside `<paper_dir>/<output.dir>/` and never edits author prose.
-3. **Strict path boundaries**: Source files must canonicalize inside `code_dir`; destination paths reject `..`, absolute roots, drive prefixes, and escaping symlinks or junctions.
-4. **Deterministic output**: Keys and file lists sort lexicographically with `/` separators and `\n` line endings on every OS.
-5. **Memory safety**: Crate-wide `#![forbid(unsafe_code)]`, zero `.unwrap()` outside tests, and zero C dependencies in the CLI.
+| File | Purpose |
+| :--- | :--- |
+| [`skills/paperlink/SKILL.md`](skills/paperlink/SKILL.md) | Run CLI commands, update `sync.toml` (with [`references/sync-toml-schema.md`](skills/paperlink/references/sync-toml-schema.md)), read `--json` output, and resolve exit code `3`. |
+| [`skills/paperlink-sync/SKILL.md`](skills/paperlink-sync/SKILL.md) | Sync new experiment outputs into `.tex` or `.typ` files using `\res{}` / `#res()` and pass `verify --strict`. |
+| [`AGENTS.md`](AGENTS.md) | Module layout, invariants, MSRV `1.85` rules, and workspace verification commands. |
 
----
+Copy the skill folders into a global or project-local skills directory:
 
-## Contributing & License
+```sh
+cp -r skills/paperlink skills/paperlink-sync ~/.agents/skills/
+```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for development setup and workspace checks.
+## Guarantees
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+1. Zero writes in `code_dir`: no command creates, edits, locks (`GIT_OPTIONAL_LOCKS=0`), or deletes files inside the research codebase.
+2. Scoped writes during `sync`: `sync` writes and prunes only inside `<paper_dir>/<output.dir>/` and never touches author prose.
+3. Strict path and collision checks: sources must canonicalize inside `code_dir`; destinations reject `..`, absolute roots, drive prefixes, symlinks or junctions escaping `paper_dir`, and case-insensitive filename collisions.
+4. Deterministic outputs: keys and artifact lists sort lexicographically with `/` separators and `\n` line endings on every OS; unchanged files keep their modification times.
+5. Safe Rust: `#![forbid(unsafe_code)]` across both crates, zero `.unwrap()` outside tests, and zero C dependencies in the CLI.
+
+## Contributing and license
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for development setup and checks. Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
