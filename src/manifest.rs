@@ -11,7 +11,7 @@ use crate::git::GitMetadata;
 use crate::hash::atomic_write_bytes;
 
 /// Filename of the generated manifest inside `<paper_dir>/<output.dir>`.
-pub const MANIFEST_FILENAME: &str = "MANIFEST.json";
+pub use crate::config::MANIFEST_FILENAME;
 
 /// Artifact category recorded in `MANIFEST.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

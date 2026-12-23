@@ -25,7 +25,7 @@ impl GitMetadata {
     #[must_use]
     pub fn short_commit(&self) -> Option<&str> {
         self.commit.as_deref().map(|sha| {
-            let end = sha.len().min(8);
+            let end = sha.char_indices().nth(8).map_or(sha.len(), |(idx, _)| idx);
             &sha[..end]
         })
     }
@@ -61,9 +61,7 @@ pub fn inspect_git(dir: &Path) -> Result<Option<GitMetadata>> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    let dirty = run_git_stdout(dir, &["status", "--porcelain"])
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+    let dirty = run_git_dirty(dir)?;
 
     let remote_url = run_git_stdout(dir, &["remote", "get-url", "origin"])
         .map(|s| sanitize_remote_url(s.trim()))
@@ -142,16 +140,49 @@ pub fn sanitize_remote_url(url: &str) -> String {
     }
 
     // Handle SCP-style remotes that mistakenly embed `user:password@host:path`.
+    // Only strip when `:` precedes the first `@` (credentials before host), then stop
+    // at the first `:` after that `@` so `@` and `:` characters in the path stay intact.
     let host_boundary = url.find('/').unwrap_or(url.len());
     let prefix = &url[..host_boundary];
-    if let Some(at_pos) = prefix.rfind('@') {
-        let userinfo = &prefix[..at_pos];
-        if userinfo.contains(':') {
-            return url[at_pos + 1..].to_owned();
+    if let (Some(first_colon), Some(first_at)) = (prefix.find(':'), prefix.find('@')) {
+        if first_colon < first_at {
+            if let Some(rel_host_colon) = prefix[first_at + 1..].find(':') {
+                let host_colon = first_at + 1 + rel_host_colon;
+                let authority = &prefix[..host_colon];
+                if let Some(at_pos) = authority.rfind('@') {
+                    return url[at_pos + 1..].to_owned();
+                }
+            }
         }
     }
 
     url.to_owned()
+}
+
+fn run_git_dirty(dir: &Path) -> Result<bool> {
+    let mut cmd = git_command();
+    let output = cmd
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain"])
+        .output()
+        .map_err(|e| PaperlinkError::GitCommandFailed {
+            message: format!("failed to run `git status --porcelain`: {e}"),
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(PaperlinkError::GitCommandFailed {
+            message: if stderr.is_empty() {
+                format!("`git status --porcelain` exited with {}", output.status)
+            } else {
+                stderr
+            },
+        });
+    }
+
+    Ok(output.stdout.iter().any(|b| !b.is_ascii_whitespace()))
 }
 
 fn run_git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
@@ -225,6 +256,41 @@ mod tests {
             sanitize_remote_url("user:secret@github.com:org/repo.git"),
             "github.com:org/repo.git"
         );
+        assert_eq!(
+            sanitize_remote_url("user:p@ss@github.com:org@1/repo.git"),
+            "github.com:org@1/repo.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("user:p@ss@github.com:team@1:sub/repo.git"),
+            "github.com:team@1:sub/repo.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("user:p:s@github.com:org/repo.git"),
+            "github.com:org/repo.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("git@github.com:org@1/repo.git"),
+            "git@github.com:org@1/repo.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("git@github.com:repo@v1"),
+            "git@github.com:repo@v1"
+        );
+        assert_eq!(
+            sanitize_remote_url("git@github.com:team@1:sub/repo.git"),
+            "git@github.com:team@1:sub/repo.git"
+        );
+    }
+
+    #[test]
+    fn short_commit_handles_multibyte_utf8_without_panicking() {
+        let meta = GitMetadata {
+            commit: Some("αβγδεζηθικλ".to_owned()),
+            branch: None,
+            dirty: false,
+            remote_url: None,
+        };
+        assert_eq!(meta.short_commit(), Some("αβγδεζηθ"));
     }
 
     #[test]

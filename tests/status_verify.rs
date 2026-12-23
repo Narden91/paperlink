@@ -240,6 +240,31 @@ AUROC is #res("test_auroc") with #results.n_samples samples.
         .assert()
         .success();
 
+    // Subdirectory Typst chapter using `../generated/...`, `/generated/...`, and code string literals.
+    fs::create_dir_all(paper.join("chapters")).unwrap();
+    fs::write(
+        paper.join("main.typ"),
+        r#"
+#let label = "ignore results.nonexistent and res(\"nonexistent\")"
+#include "chapters/results.typ"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        paper.join("chapters/results.typ"),
+        r#"
+#import "../generated/results.typ": results, res
+AUROC is #res("test_auroc") across #results.n_samples samples.
+#image("/generated/figures/fig_roc.pdf")
+"#,
+    )
+    .unwrap();
+
+    paperlink_cmd()
+        .args(["verify", "--paper", paper.to_str().unwrap(), "--strict"])
+        .assert()
+        .success();
+
     fs::write(
         paper.join("main.typ"),
         r#"

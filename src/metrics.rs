@@ -90,6 +90,9 @@ pub fn load_metrics(canonical_code_dir: &Path, cfg: &MetricsConfig) -> Result<Lo
         let rel = validate_relative_path(Path::new(source_str))?;
         let candidate = canonical_code_dir.join(&rel);
         let canonical_src = validate_source_within(canonical_code_dir, &candidate)?;
+        if !canonical_src.is_file() {
+            return Err(PaperlinkError::MissingSource { path: candidate });
+        }
         let source_slash = path_to_slash_string(&rel);
 
         if !source_digests.contains_key(&source_slash) {
@@ -97,8 +100,9 @@ pub fn load_metrics(canonical_code_dir: &Path, cfg: &MetricsConfig) -> Result<Lo
             source_digests.insert(source_slash.clone(), digest);
         }
 
-        let ext = canonical_src
+        let ext = rel
             .extension()
+            .or_else(|| canonical_src.extension())
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
@@ -414,6 +418,9 @@ fn load_csv_table_rule(
     let rel = validate_relative_path(Path::new(&rule.source))?;
     let candidate = canonical_code_dir.join(&rel);
     let canonical_src = validate_source_within(canonical_code_dir, &candidate)?;
+    if !canonical_src.is_file() {
+        return Err(PaperlinkError::MissingSource { path: candidate });
+    }
     let source_slash = path_to_slash_string(&rel);
 
     if !source_digests.contains_key(&source_slash) {
@@ -487,6 +494,9 @@ fn parse_csv_scalar(raw: &str) -> MetricValue {
     if let Ok(i) = raw.parse::<i64>() {
         return MetricValue::Int(i);
     }
+    if let Ok(u) = raw.parse::<u64>() {
+        return MetricValue::Uint(u);
+    }
     if let Ok(f) = raw.parse::<f64>() {
         if f.is_finite() {
             return MetricValue::Float(f);
@@ -499,7 +509,7 @@ fn parse_csv_scalar(raw: &str) -> MetricValue {
     }
 }
 
-/// Output representation produced by [`format_metric_number`] before target-specific
+/// Output representation produced by [`format_scalar`] before target-specific
 /// escaping is applied by the renderer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormattedScalar {
@@ -523,6 +533,8 @@ pub enum FormattedScalar {
         mantissa: String,
         /// Integer exponent string (e.g., `"-4"`).
         exponent: String,
+        /// Append `%` (or `\%` in LaTeX) when `percent = true` scaled the value by 100.
+        percent: bool,
     },
 }
 
@@ -542,7 +554,11 @@ pub fn format_scalar(value: &MetricValue, rule: Option<&MetricFormatRule>) -> Fo
                 num
             };
             let (mantissa, exponent) = format_scientific_parts(scaled, rule.decimals);
-            return FormattedScalar::Scientific { mantissa, exponent };
+            return FormattedScalar::Scientific {
+                mantissa,
+                exponent,
+                percent: rule.percent,
+            };
         }
 
         if rule.percent {
@@ -777,7 +793,43 @@ mod tests {
             FormattedScalar::Scientific {
                 mantissa: "2.3".to_owned(),
                 exponent: "-4".to_owned(),
+                percent: false,
             }
         );
+
+        let f_sci_pct = MetricFormatRule {
+            scientific: true,
+            percent: true,
+            decimals: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_scalar(&MetricValue::Float(0.00023), Some(&f_sci_pct)),
+            FormattedScalar::Scientific {
+                mantissa: "2.3".to_owned(),
+                exponent: "-2".to_owned(),
+                percent: true,
+            }
+        );
+
+        assert_eq!(
+            parse_csv_scalar("18446744073709551615"),
+            MetricValue::Uint(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn rejects_directory_as_metric_source() {
+        let dir = TempDir::new().unwrap();
+        let canonical = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(dir.path().join("outputs/not_a_file.json")).unwrap();
+        let cfg = MetricsConfig {
+            sources: vec!["outputs/not_a_file.json".to_owned()],
+            ..MetricsConfig::default()
+        };
+        assert!(matches!(
+            load_metrics(&canonical, &cfg),
+            Err(PaperlinkError::MissingSource { .. })
+        ));
     }
 }

@@ -1,7 +1,6 @@
 mod common;
 
 use std::fs;
-use std::process::Command;
 
 use common::{StudyFixture, paperlink_cmd};
 use predicates::prelude::*;
@@ -276,6 +275,107 @@ fn init_rejects_symlink_dotdot_into_code_dir_and_never_creates_dirs_inside_code(
     );
 }
 
+#[test]
+fn init_force_rejects_symlink_inside_paper_dir_pointing_to_code_dir() {
+    let fx = StudyFixture::new();
+    let paper = fx.paper_dir();
+    fs::create_dir_all(&paper).unwrap();
+
+    let sections_link = paper.join("sections");
+    assert!(
+        create_dir_link(&fx.code_dir, &sections_link),
+        "failed to create symlink or junction for init --force test"
+    );
+
+    paperlink_cmd()
+        .args([
+            "init",
+            fx.code_dir.to_str().unwrap(),
+            "--paper",
+            paper.to_str().unwrap(),
+            "--force",
+            "--no-git",
+            "--no-workspace",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("traversal"));
+
+    assert!(!fx.code_dir.join("01_introduction.tex").exists());
+}
+
+#[test]
+fn sync_dry_run_and_verify_reject_symlink_inside_output_dir() {
+    let fx = StudyFixture::new();
+    let paper = fx.paper_dir();
+    let outside_dir = fx.root.path().join("outside_verify");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("fig_roc.pdf"), b"%PDF-outside").unwrap();
+
+    paperlink_cmd()
+        .args([
+            "init",
+            fx.code_dir.to_str().unwrap(),
+            "--no-git",
+            "--no-workspace",
+        ])
+        .assert()
+        .success();
+
+    fs::write(
+        paper.join("sync.toml"),
+        r#"
+schema_version = 1
+[figures]
+"outputs/roc_curve.pdf" = "fig_roc.pdf"
+"#,
+    )
+    .unwrap();
+
+    fs::create_dir_all(paper.join("generated")).unwrap();
+    let figs_link = paper.join("generated").join("figures");
+    assert!(
+        create_dir_link(&outside_dir, &figs_link),
+        "failed to create symlink or junction inside generated/"
+    );
+
+    // Dry-run sync must reject escaping destination symlinks before reading them.
+    paperlink_cmd()
+        .args(["sync", "--paper", paper.to_str().unwrap(), "--dry-run"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("traversal"));
+
+    // Standalone verify must also reject escaping symlinks inside generated/.
+    fs::write(
+        paper.join("generated/MANIFEST.json"),
+        r#"{
+  "schema_version": 1,
+  "paperlink_version": "0.1.0",
+  "synced_at": "2026-12-23T13:45:00Z",
+  "git": null,
+  "metrics_sources": [],
+  "artifacts": [
+    {
+      "category": "figures",
+      "source": "outputs/roc_curve.pdf",
+      "dest": "figures/fig_roc.pdf",
+      "sha256": "0000",
+      "bytes": 12
+    }
+  ]
+}
+"#,
+    )
+    .unwrap();
+
+    paperlink_cmd()
+        .args(["verify", "--paper", paper.to_str().unwrap()])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("traversal"));
+}
+
 fn create_dir_link(target: &std::path::Path, link: &std::path::Path) -> bool {
     #[cfg(unix)]
     {
@@ -301,7 +401,7 @@ fn create_file_symlink(target: &std::path::Path, link: &std::path::Path) -> bool
 fn create_dir_junction(target: &std::path::Path, link: &std::path::Path) -> bool {
     #[cfg(windows)]
     {
-        Command::new("cmd")
+        std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(link)
             .arg(target)

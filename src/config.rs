@@ -17,6 +17,8 @@ pub const LOCAL_CONFIG_TOML: &str = ".paperlink.local.toml";
 pub const CODE_DIR_ENV_VAR: &str = "PAPERLINK_CODE_DIR";
 /// Supported configuration schema version.
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+/// Filename of the generated manifest inside `<paper_dir>/<output.dir>`.
+pub const MANIFEST_FILENAME: &str = "MANIFEST.json";
 
 /// Parsed contents of `sync.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,14 +197,17 @@ fn default_typst_file() -> String {
 /// Locate the manuscript root containing `sync.toml`.
 pub fn find_paper_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     if let Some(dir) = explicit {
-        if dir.join(SYNC_TOML).is_file() {
+        let resolved = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            cwd.join(dir)
+        };
+        if resolved.join(SYNC_TOML).is_file() {
             return Ok(strip_verbatim_prefix(
-                &fs::canonicalize(dir).map_err(|e| PaperlinkError::io(dir, e))?,
+                &fs::canonicalize(&resolved).map_err(|e| PaperlinkError::io(&resolved, e))?,
             ));
         }
-        return Err(PaperlinkError::PaperRootNotFound {
-            start: dir.to_path_buf(),
-        });
+        return Err(PaperlinkError::PaperRootNotFound { start: resolved });
     }
 
     let mut current = cwd.to_path_buf();
@@ -264,24 +269,35 @@ pub fn load_sync_config(paper_dir: &Path) -> Result<SyncConfig> {
     cfg.metrics.typst_file = path_to_slash_string(&clean_typst);
 
     if cfg.output.target.includes_latex()
-        && cfg.metrics.latex_file == crate::manifest::MANIFEST_FILENAME
+        && cfg
+            .metrics
+            .latex_file
+            .eq_ignore_ascii_case(MANIFEST_FILENAME)
     {
         return Err(PaperlinkError::DestinationCollision {
-            dest: PathBuf::from(crate::manifest::MANIFEST_FILENAME),
-            first: PathBuf::from(crate::manifest::MANIFEST_FILENAME),
+            dest: PathBuf::from(MANIFEST_FILENAME),
+            first: PathBuf::from(MANIFEST_FILENAME),
             second: PathBuf::from("metrics.latex_file"),
         });
     }
     if cfg.output.target.includes_typst()
-        && cfg.metrics.typst_file == crate::manifest::MANIFEST_FILENAME
+        && cfg
+            .metrics
+            .typst_file
+            .eq_ignore_ascii_case(MANIFEST_FILENAME)
     {
         return Err(PaperlinkError::DestinationCollision {
-            dest: PathBuf::from(crate::manifest::MANIFEST_FILENAME),
-            first: PathBuf::from(crate::manifest::MANIFEST_FILENAME),
+            dest: PathBuf::from(MANIFEST_FILENAME),
+            first: PathBuf::from(MANIFEST_FILENAME),
             second: PathBuf::from("metrics.typst_file"),
         });
     }
-    if cfg.output.target == OutputTarget::Both && cfg.metrics.latex_file == cfg.metrics.typst_file {
+    if cfg.output.target == OutputTarget::Both
+        && cfg
+            .metrics
+            .latex_file
+            .eq_ignore_ascii_case(&cfg.metrics.typst_file)
+    {
         return Err(PaperlinkError::DestinationCollision {
             dest: PathBuf::from(&cfg.metrics.latex_file),
             first: PathBuf::from("metrics.latex_file"),
@@ -331,10 +347,27 @@ pub fn resolve_code_dir(
     cli_override: Option<&Path>,
     env_override: Option<&str>,
 ) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().map_err(PaperlinkError::io_plain)?;
+    resolve_code_dir_from(paper_dir, &cwd, cli_override, env_override)
+}
+
+/// Resolve `code_dir` using precedence `--code` > `env_override` > `.paperlink.local.toml`,
+/// resolving relative CLI or environment paths against `cwd`.
+pub fn resolve_code_dir_from(
+    paper_dir: &Path,
+    cwd: &Path,
+    cli_override: Option<&Path>,
+    env_override: Option<&str>,
+) -> Result<PathBuf> {
     let raw_path = if let Some(cli) = cli_override {
-        cli.to_path_buf()
+        if cli.is_absolute() {
+            cli.to_path_buf()
+        } else {
+            cwd.join(cli)
+        }
     } else if let Some(env_val) = env_override.filter(|s| !s.trim().is_empty()) {
-        PathBuf::from(env_val)
+        let p = PathBuf::from(env_val);
+        if p.is_absolute() { p } else { cwd.join(p) }
     } else if let Some(local) = load_local_config(paper_dir)? {
         let p = PathBuf::from(&local.code_dir);
         if p.is_absolute() {
@@ -451,15 +484,52 @@ pub fn is_drive_prefix_segment(segment: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
+/// Return `true` if `name` is a safe single directory name (no slashes, `.`, `..`, or drive prefix).
+#[must_use]
+pub fn is_valid_single_dir_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\'])
+        || is_drive_prefix_segment(name)
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+/// Derive a default study slug from a cleaned codebase directory path.
+#[must_use]
+pub fn default_study_name(clean_code: &Path) -> String {
+    clean_code
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "study".to_owned())
+}
+
 /// Resolve `candidate` step-by-step against the filesystem (canonicalizing existing
 /// prefixes before evaluating `..` so symlinks + `..` cannot bypass the boundary),
 /// reject any result inside `canonical_code`, and return a normalized `..`-free path.
 pub fn ensure_outside_code_dir(canonical_code: &Path, candidate: &Path) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().map_err(PaperlinkError::io_plain)?;
+    ensure_outside_code_dir_from(canonical_code, &cwd, candidate)
+}
+
+/// Variant of [`ensure_outside_code_dir`] resolving relative candidates against `base_dir`.
+pub fn ensure_outside_code_dir_from(
+    canonical_code: &Path,
+    base_dir: &Path,
+    candidate: &Path,
+) -> Result<PathBuf> {
     let abs_candidate = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
-        let cwd = std::env::current_dir().map_err(PaperlinkError::io_plain)?;
-        cwd.join(candidate)
+        base_dir.join(candidate)
     };
 
     let mut resolved = PathBuf::new();
@@ -504,6 +574,12 @@ pub fn ensure_outside_code_dir(canonical_code: &Path, candidate: &Path) -> Resul
     Ok(strip_verbatim_prefix(&resolved))
 }
 
+/// Verify that every existing component of `canonical_base.join(rel)` stays inside
+/// `canonical_base` without crossing symlinks or escaping junctions (used by standalone `verify`).
+pub fn validate_path_within_dir(canonical_base: &Path, rel: &Path) -> Result<()> {
+    validate_components_within(canonical_base, None, rel)
+}
+
 /// Verify that every existing path component of `base.join(rel)` stays inside `canonical_base`,
 /// contains no symlinks or junctions escaping `canonical_base`, and never enters `canonical_code`.
 pub fn validate_dest_within(
@@ -517,7 +593,14 @@ pub fn validate_dest_within(
             reason: "destination base resides inside code_dir".to_owned(),
         });
     }
+    validate_components_within(canonical_base, Some(canonical_code), rel)
+}
 
+fn validate_components_within(
+    canonical_base: &Path,
+    forbidden_code: Option<&Path>,
+    rel: &Path,
+) -> Result<()> {
     let mut cursor = canonical_base.to_path_buf();
     for comp in rel.components() {
         let Component::Normal(part) = comp else {
@@ -539,7 +622,8 @@ pub fn validate_dest_within(
                 }
                 let canonical =
                     fs::canonicalize(&cursor).map_err(|e| PaperlinkError::io(&cursor, e))?;
-                if !canonical.starts_with(canonical_base) || canonical.starts_with(canonical_code) {
+                let enters_code = forbidden_code.is_some_and(|code| canonical.starts_with(code));
+                if !canonical.starts_with(canonical_base) || enters_code {
                     return Err(PaperlinkError::PathTraversal {
                         path: cursor,
                         reason: format!(
@@ -801,5 +885,36 @@ typst_file = "shared.out"
         let paper = root.join("study-paper");
         let code = root.join("study");
         assert_eq!(compute_relative_or_absolute(&paper, &code), "../study");
+    }
+
+    #[test]
+    fn find_paper_root_and_code_dir_respect_explicit_cwd() {
+        let dir = TempDir::new().unwrap();
+        let paper = dir.path().join("sub").join("paper");
+        let code = dir.path().join("code");
+        fs::create_dir_all(&paper).unwrap();
+        fs::create_dir_all(&code).unwrap();
+        fs::write(paper.join(SYNC_TOML), "schema_version = 1\n").unwrap();
+
+        let found = find_paper_root(Some(Path::new("sub/paper")), dir.path()).unwrap();
+        assert_eq!(
+            found,
+            strip_verbatim_prefix(&fs::canonicalize(&paper).unwrap())
+        );
+
+        let resolved_code =
+            resolve_code_dir_from(&paper, dir.path(), Some(Path::new("code")), None).unwrap();
+        assert_eq!(resolved_code, fs::canonicalize(&code).unwrap());
+    }
+
+    #[test]
+    fn validates_single_dir_name_including_drive_prefix() {
+        assert!(is_valid_single_dir_name("my-study-paper"));
+        assert!(!is_valid_single_dir_name(""));
+        assert!(!is_valid_single_dir_name("."));
+        assert!(!is_valid_single_dir_name(".."));
+        assert!(!is_valid_single_dir_name("a/b"));
+        assert!(!is_valid_single_dir_name(r"a\b"));
+        assert!(!is_valid_single_dir_name("C:escape"));
     }
 }

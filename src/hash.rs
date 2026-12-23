@@ -1,7 +1,7 @@
 //! Streaming SHA-256 hashing and atomic file writes.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,16 +15,13 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Compute the lowercase hex SHA-256 digest and byte length of `path` using a
 /// fixed 64 KiB streaming buffer.
 pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
-    let file = File::open(path).map_err(|e| PaperlinkError::io(path, e))?;
-    let mut reader = BufReader::with_capacity(BUF_SIZE, file);
+    let mut file = File::open(path).map_err(|e| PaperlinkError::io(path, e))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; BUF_SIZE];
+    let mut buf = vec![0u8; BUF_SIZE];
     let mut total_bytes: u64 = 0;
 
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| PaperlinkError::io(path, e))?;
+        let n = read_retry_eintr(&mut file, &mut buf).map_err(|e| PaperlinkError::io(path, e))?;
         if n == 0 {
             break;
         }
@@ -51,10 +48,9 @@ pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
     let tmp_path = temp_path_for(dest);
 
     let write_res = (|| -> io::Result<()> {
-        let file = File::create(&tmp_path)?;
-        let mut writer = BufWriter::with_capacity(BUF_SIZE, file);
-        writer.write_all(bytes)?;
-        writer.flush()?;
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
         Ok(())
     })();
 
@@ -68,38 +64,43 @@ pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Stream-copy `src` to `dest` atomically via a temporary file in `dest`'s directory.
 pub fn atomic_copy_file(src: &Path, dest: &Path) -> Result<u64> {
+    let (_, bytes) = atomic_copy_and_hash(src, dest)?;
+    Ok(bytes)
+}
+
+/// Stream-copy `src` to `dest` atomically while computing the exact lowercase hex
+/// SHA-256 digest and byte count of the written bytes in a single pass.
+pub fn atomic_copy_and_hash(src: &Path, dest: &Path) -> Result<(String, u64)> {
     ensure_parent_dir(dest)?;
     let tmp_path = temp_path_for(dest);
 
-    let copy_res = (|| -> Result<u64> {
-        let src_file = File::open(src).map_err(|e| PaperlinkError::io(src, e))?;
-        let mut reader = BufReader::with_capacity(BUF_SIZE, src_file);
+    let copy_res = (|| -> Result<(String, u64)> {
+        let mut src_file = File::open(src).map_err(|e| PaperlinkError::io(src, e))?;
+        let mut dst_file = File::create(&tmp_path).map_err(|e| PaperlinkError::io(&tmp_path, e))?;
 
-        let dst_file = File::create(&tmp_path).map_err(|e| PaperlinkError::io(&tmp_path, e))?;
-        let mut writer = BufWriter::with_capacity(BUF_SIZE, dst_file);
-
-        let mut buf = [0u8; BUF_SIZE];
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; BUF_SIZE];
         let mut total: u64 = 0;
         loop {
-            let n = reader
-                .read(&mut buf)
+            let n = read_retry_eintr(&mut src_file, &mut buf)
                 .map_err(|e| PaperlinkError::io(src, e))?;
             if n == 0 {
                 break;
             }
-            writer
+            hasher.update(&buf[..n]);
+            dst_file
                 .write_all(&buf[..n])
                 .map_err(|e| PaperlinkError::io(&tmp_path, e))?;
             total += n as u64;
         }
-        writer
+        dst_file
             .flush()
             .map_err(|e| PaperlinkError::io(&tmp_path, e))?;
-        Ok(total)
+        Ok((hex_encode(&hasher.finalize()), total))
     })();
 
-    let total = match copy_res {
-        Ok(n) => n,
+    let result = match copy_res {
+        Ok(res) => res,
         Err(err) => {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
@@ -107,7 +108,17 @@ pub fn atomic_copy_file(src: &Path, dest: &Path) -> Result<u64> {
     };
 
     replace_file(&tmp_path, dest)?;
-    Ok(total)
+    Ok(result)
+}
+
+fn read_retry_eintr<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn ensure_parent_dir(dest: &Path) -> Result<()> {
@@ -134,23 +145,13 @@ fn temp_path_for(dest: &Path) -> PathBuf {
 }
 
 fn replace_file(tmp_path: &Path, dest: &Path) -> Result<()> {
+    // Rust's `std::fs::rename` uses atomic replace on Unix and `MoveFileExW` with
+    // `MOVEFILE_REPLACE_EXISTING` on Windows, so never delete `dest` ahead of a failed rename.
     match fs::rename(tmp_path, dest) {
         Ok(()) => Ok(()),
-        Err(first_err) => {
-            // Windows `MoveFile` fails when the target exists; remove and retry cleanly.
-            if cfg!(windows) && dest.exists() {
-                if let Err(remove_err) = fs::remove_file(dest) {
-                    let _ = fs::remove_file(tmp_path);
-                    return Err(PaperlinkError::io(dest, remove_err));
-                }
-                if let Err(retry_err) = fs::rename(tmp_path, dest) {
-                    let _ = fs::remove_file(tmp_path);
-                    return Err(PaperlinkError::io(dest, retry_err));
-                }
-                return Ok(());
-            }
+        Err(err) => {
             let _ = fs::remove_file(tmp_path);
-            Err(PaperlinkError::io(dest, first_err))
+            Err(PaperlinkError::io(dest, err))
         }
     }
 }

@@ -10,7 +10,8 @@ use walkdir::WalkDir;
 
 use crate::cli::VerifyArgs;
 use crate::config::{
-    SyncConfig, find_paper_root, load_sync_config, path_to_slash_string, validate_relative_path,
+    MANIFEST_FILENAME, SyncConfig, find_paper_root, load_sync_config, path_to_slash_string,
+    validate_path_within_dir, validate_relative_path,
 };
 use crate::error::{PaperlinkError, Result};
 use crate::hash::sha256_file;
@@ -43,7 +44,7 @@ pub struct MissingReference {
     pub target: String,
 }
 
-/// Complete verification result produced by [`run_verify_report`].
+/// Complete verification result produced by [`compute_verify`].
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyReport {
     /// Manuscript root path.
@@ -69,9 +70,27 @@ pub struct VerifyReport {
 /// Compute the standalone verification report for a manuscript directory.
 pub fn compute_verify(args: &VerifyArgs, cwd: &Path) -> Result<VerifyReport> {
     let paper_dir = find_paper_root(args.paper.as_deref(), cwd)?;
+    let canonical_paper =
+        fs::canonicalize(&paper_dir).map_err(|e| PaperlinkError::io(&paper_dir, e))?;
     let cfg = load_sync_config(&paper_dir)?;
+    validate_path_within_dir(&canonical_paper, &cfg.output.dir)?;
+
     let output_dir = paper_dir.join(&cfg.output.dir);
     let output_dir_slash = path_to_slash_string(&cfg.output.dir);
+    let canonical_output = if output_dir.exists() {
+        let canonical =
+            fs::canonicalize(&output_dir).map_err(|e| PaperlinkError::io(&output_dir, e))?;
+        if !canonical.starts_with(&canonical_paper) {
+            return Err(PaperlinkError::PathTraversal {
+                path: output_dir,
+                reason: "output directory escaped paper_dir".to_owned(),
+            });
+        }
+        validate_path_within_dir(&canonical, Path::new(MANIFEST_FILENAME))?;
+        Some(canonical)
+    } else {
+        None
+    };
 
     let manifest = load_manifest(&output_dir)?;
     let mut missing_manifest_files: Vec<String> = Vec::new();
@@ -82,6 +101,9 @@ pub fn compute_verify(args: &VerifyArgs, cwd: &Path) -> Result<VerifyReport> {
         manifest_entries.clone_from(&m.artifacts);
         for entry in &m.artifacts {
             let rel = validate_relative_path(Path::new(&entry.dest))?;
+            if let Some(ref canon_out) = canonical_output {
+                validate_path_within_dir(canon_out, &rel)?;
+            }
             let abs = output_dir.join(&rel);
             if !abs.is_file() {
                 missing_manifest_files.push(entry.dest.clone());
@@ -99,12 +121,18 @@ pub fn compute_verify(args: &VerifyArgs, cwd: &Path) -> Result<VerifyReport> {
     }
 
     let defined_latex_keys = if cfg.output.target.includes_latex() {
+        if let Some(ref canon_out) = canonical_output {
+            validate_path_within_dir(canon_out, Path::new(&cfg.metrics.latex_file))?;
+        }
         parse_defined_latex_keys(&output_dir.join(&cfg.metrics.latex_file))?
     } else {
         BTreeSet::new()
     };
 
     let defined_typst_keys = if cfg.output.target.includes_typst() {
+        if let Some(ref canon_out) = canonical_output {
+            validate_path_within_dir(canon_out, Path::new(&cfg.metrics.typst_file))?;
+        }
         parse_defined_typst_keys(&output_dir.join(&cfg.metrics.typst_file))?
     } else {
         BTreeSet::new()
@@ -291,14 +319,24 @@ fn check_asset_reference(
     referenced_artifacts: &mut BTreeSet<String>,
     missing_artifact_refs: &mut Vec<MissingReference>,
 ) {
-    let norm = raw_path.trim().replace('\\', "/");
-    let norm = norm.strip_prefix("./").unwrap_or(&norm);
+    let norm_raw = raw_path.trim().replace('\\', "/");
+    if norm_raw.is_empty() {
+        return;
+    }
+
+    let resolved_norm = if kind == AssetRefKind::TypstAsset {
+        resolve_typst_asset_path(source_file, &norm_raw)
+    } else {
+        Some(norm_raw.strip_prefix("./").unwrap_or(&norm_raw).to_owned())
+    };
+    let Some(norm) = resolved_norm else {
+        return;
+    };
     if norm.is_empty() {
         return;
     }
 
-    let prefix_with_slash = format!("{output_dir_slash}/");
-    if let Some(rel_under_gen) = norm.strip_prefix(&prefix_with_slash) {
+    if let Some(rel_under_gen) = strip_dir_prefix(&norm, output_dir_slash) {
         if let Some(matched) = resolve_generated_target(output_dir, rel_under_gen, kind) {
             referenced_artifacts.insert(matched);
         } else {
@@ -314,7 +352,7 @@ fn check_asset_reference(
     // Also resolve `figures/...` or `tables/...` when matching an artifact inside `generated/`
     // (for example when a manuscript sets `\graphicspath{{generated/}}`).
     if norm.starts_with("figures/") || norm.starts_with("tables/") {
-        if let Some(matched) = resolve_generated_target(output_dir, norm, kind) {
+        if let Some(matched) = resolve_generated_target(output_dir, &norm, kind) {
             if manifest_dests.contains(&matched) {
                 referenced_artifacts.insert(matched);
                 return;
@@ -325,8 +363,8 @@ fn check_asset_reference(
     // If `figures/...` or `tables/...` does not exist in `paper_dir` either, check if it matches
     // a missing manifest entry so broken generated links are still caught.
     if (norm.starts_with("figures/") || norm.starts_with("tables/"))
-        && resolve_generated_target(paper_dir, norm, kind).is_none()
-        && candidate_paths_for(norm, kind)
+        && resolve_generated_target(paper_dir, &norm, kind).is_none()
+        && candidate_paths_for(&norm, kind)
             .iter()
             .any(|cand| manifest_dests.contains(cand))
     {
@@ -336,6 +374,39 @@ fn check_asset_reference(
             target: raw_path.trim().to_owned(),
         });
     }
+}
+
+/// Resolve a Typst asset path to a manuscript-root-relative `/` path.
+/// Leading `/` is project-root relative; relative paths resolve against `source_file`'s parent.
+fn resolve_typst_asset_path(source_file: &str, raw_slash: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let tail = if let Some(rooted) = raw_slash.strip_prefix('/') {
+        rooted
+    } else {
+        if let Some((parent, _)) = source_file.rsplit_once('/') {
+            for seg in parent.split('/') {
+                if !seg.is_empty() && seg != "." {
+                    parts.push(seg);
+                }
+            }
+        }
+        raw_slash
+    };
+
+    for seg in tail.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn strip_dir_prefix<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    path.strip_prefix(dir)?.strip_prefix('/')
 }
 
 fn resolve_generated_target(base_dir: &Path, rel: &str, kind: AssetRefKind) -> Option<String> {
@@ -377,19 +448,7 @@ fn collect_manuscript_sources(
     let mut files: Vec<(String, PathBuf, String)> = Vec::new();
 
     for entry_res in WalkDir::new(paper_dir).follow_links(false) {
-        let entry = entry_res.map_err(|e| {
-            let path = e.path().map(Path::to_path_buf);
-            match e.into_io_error() {
-                Some(io_err) => PaperlinkError::Io {
-                    path,
-                    source: io_err,
-                },
-                None => PaperlinkError::Io {
-                    path,
-                    source: std::io::Error::other("directory walk failed"),
-                },
-            }
-        })?;
+        let entry = entry_res?;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -424,7 +483,7 @@ fn is_excluded_manuscript_path(rel_slash: &str, output_dir_slash: &str) -> bool 
         || rel_slash == "build"
         || rel_slash.starts_with("build/")
         || rel_slash == output_dir_slash
-        || rel_slash.starts_with(&format!("{output_dir_slash}/"))
+        || strip_dir_prefix(rel_slash, output_dir_slash).is_some()
 }
 
 /// Strip LaTeX `%` comments line by line, ignoring escaped `\%` (odd number of preceding `\`).
@@ -509,12 +568,22 @@ pub fn strip_typst_comments(input: &str) -> String {
             continue;
         }
 
-        if bytes[i] == b'(' || bytes[i] == b'[' {
-            delim_stack.push(bytes[i]);
-            out.push(bytes[i] as char);
+        if bytes[i] == b'(' {
+            let in_code_parens = delim_stack.last() == Some(&b'(');
+            let marker = if is_typst_code_paren_start(input, i, in_code_parens) {
+                b'('
+            } else {
+                b'p'
+            };
+            delim_stack.push(marker);
+            out.push('(');
+            i += 1;
+        } else if bytes[i] == b'[' {
+            delim_stack.push(b'[');
+            out.push('[');
             i += 1;
         } else if bytes[i] == b')' {
-            if delim_stack.last() == Some(&b'(') {
+            if matches!(delim_stack.last(), Some(&b'(' | &b'p')) {
                 delim_stack.pop();
             }
             out.push(')');
@@ -557,6 +626,23 @@ pub fn strip_typst_comments(input: &str) -> String {
     }
 
     out
+}
+
+/// Returns `true` when `(` at `paren_pos` opens a Typst code-mode group or call
+/// (e.g., `#text(...)`, `#(...)`, `= (...)`, or nested inside code parens), rather than
+/// prose parentheses such as `(e.g., "accuracy = #res(\"key\")")`.
+fn is_typst_code_paren_start(input: &str, paren_pos: usize, in_code_parens: bool) -> bool {
+    if in_code_parens {
+        return true;
+    }
+    if paren_pos > 0 {
+        let prev = input.as_bytes()[paren_pos - 1];
+        if prev == b'#' || is_typst_ident_byte(prev) {
+            return true;
+        }
+    }
+    let before = input[..paren_pos].trim_end_matches([' ', '\t']);
+    before.ends_with('=')
 }
 
 fn is_typst_code_string_start(input: &str, quote_pos: usize, in_code_parens: bool) -> bool {
@@ -702,7 +788,23 @@ fn extract_balanced_parens(s: &str) -> Option<&str> {
 }
 
 fn unescape_typst_key(s: &str) -> String {
-    s.replace(r#"\""#, "\"").replace(r"\\", "\\")
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                match next {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Extract `(line_number, key)` pairs for every `\res{<key>}` call in comment-stripped LaTeX.
@@ -760,29 +862,36 @@ fn extract_latex_asset_refs(stripped: &str) -> Vec<(usize, AssetRefKind, String)
         i = after_cmd;
     }
 
-    // 2. `\input{path}`
+    // 2. `\input{path}` and `\include{path}`
+    scan_latex_braced_cmd(stripped, r"\input", AssetRefKind::LatexInput, &mut out);
+    scan_latex_braced_cmd(stripped, r"\include", AssetRefKind::LatexInput, &mut out);
+
+    out.sort_by_key(|item| item.0);
+    out
+}
+
+fn scan_latex_braced_cmd(
+    stripped: &str,
+    cmd: &str,
+    kind: AssetRefKind,
+    out: &mut Vec<(usize, AssetRefKind, String)>,
+) {
+    let bytes = stripped.as_bytes();
     let mut j = 0usize;
-    while let Some(rel) = stripped[j..].find(r"\input") {
+    while let Some(rel) = stripped[j..].find(cmd) {
         let cmd_start = j + rel;
-        let after_cmd = cmd_start + r"\input".len();
+        let after_cmd = cmd_start + cmd.len();
         if count_preceding_backslashes(bytes, cmd_start) % 2 == 0
             && !next_is_ascii_alpha(bytes, after_cmd)
         {
             if let Some((arg, next_pos)) = parse_latex_braced_arg(stripped, after_cmd) {
-                out.push((
-                    line_number_at(stripped, cmd_start),
-                    AssetRefKind::LatexInput,
-                    arg,
-                ));
+                out.push((line_number_at(stripped, cmd_start), kind, arg));
                 j = next_pos;
                 continue;
             }
         }
         j = after_cmd;
     }
-
-    out.sort_by_key(|item| item.0);
-    out
 }
 
 fn parse_latex_opt_and_braced_arg(s: &str, start: usize) -> Option<(String, usize)> {
@@ -837,11 +946,12 @@ struct TypstScanResult {
 }
 
 /// Single-pass O(n) Typst scanner returning metric keys and asset paths while
-/// respecting prose smart quotes and raw backtick blocks.
+/// respecting code string literals, prose smart quotes, and raw backtick blocks.
 fn scan_typst_refs(stripped: &str) -> TypstScanResult {
     let mut keys = Vec::new();
     let mut assets = Vec::new();
     let bytes = stripped.as_bytes();
+    let mut delim_stack: Vec<u8> = Vec::new();
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -851,26 +961,81 @@ fn scan_typst_refs(stripped: &str) -> TypstScanResult {
             continue;
         }
 
+        if bytes[i] == b'(' {
+            let in_code_parens = delim_stack.last() == Some(&b'(');
+            let marker = if is_typst_code_paren_start(stripped, i, in_code_parens) {
+                b'('
+            } else {
+                b'p'
+            };
+            delim_stack.push(marker);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            delim_stack.push(b'[');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b')' {
+            if matches!(delim_stack.last(), Some(&b'(' | &b'p')) {
+                delim_stack.pop();
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b']' {
+            if delim_stack.last() == Some(&b'[') {
+                delim_stack.pop();
+            }
+            i += 1;
+            continue;
+        }
+
+        // Skip generic Typst code string literals so `#let s = "results.fake"` produces no false positives,
+        // while prose quotes (`"AUROC = #res(\"key\")"`) and inch marks (`5"`) remain scanned.
+        if bytes[i] == b'"' {
+            let in_code_parens = delim_stack.last() == Some(&b'(');
+            if is_typst_code_string_start(stripped, i, in_code_parens)
+                && has_closing_quote_on_line(stripped, i)
+            {
+                if let Some((_, next_pos)) = parse_first_quoted_arg(stripped, i) {
+                    i = next_pos;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
         let boundary_ok = i == 0 || !is_typst_ident_byte(bytes[i - 1]);
         if boundary_ok {
             let rest = &stripped[i..];
 
-            // Consume `#import "..."` / `import "..."` before checking `results.` so
+            // Consume `#import "..."` and `#include "..."` before checking `results.` so
             // paths like `"generated/results.typ"` are recorded as assets, not keys.
-            if rest.starts_with("import") {
-                let after = i + "import".len();
-                if after < bytes.len() && bytes[after].is_ascii_whitespace() {
-                    if let Some((path, next_pos)) = parse_first_quoted_arg(stripped, after) {
-                        assets.push((line_number_at(stripped, i), path));
-                        i = next_pos;
-                        continue;
+            let mut matched_directive = false;
+            for kw in ["import", "include"] {
+                if rest.starts_with(kw) {
+                    let after = i + kw.len();
+                    if after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                        if let Some((path, next_pos)) = parse_first_quoted_arg(stripped, after) {
+                            assets.push((line_number_at(stripped, i), path));
+                            i = next_pos;
+                            matched_directive = true;
+                            break;
+                        }
                     }
                 }
+            }
+            if matched_directive {
+                continue;
             }
             if rest.starts_with("image(") {
                 if let Some((path, next_pos)) = parse_first_quoted_arg(stripped, i + "image(".len())
                 {
                     assets.push((line_number_at(stripped, i), path));
+                    delim_stack.push(b'(');
                     i = next_pos;
                     continue;
                 }
@@ -1069,5 +1234,56 @@ See `https://example.org` and `a // b` with #res("after_raw").
             .map(|(_, k)| k)
             .collect();
         assert_eq!(keys, vec!["test_auroc", "n_samples", "after_raw"]);
+    }
+
+    #[test]
+    fn typst_scanner_skips_code_strings_and_handles_include_and_relative_paths() {
+        let src = r#"
+#let note = "ignore results.fake and res(\"fake\")"
+#text("also ignore results.in_arg")
+#let items = ("ignore results.in_array", "ok")
+In prose (e.g., "accuracy = #res("prose_paren_key")") and #box(res("box_key")).
+#include "../generated/tables/tab_main.typ"
+#image("/generated/figures/fig_roc.pdf")
+Real: #res("real_key")
+"#;
+        let stripped = strip_typst_comments(src);
+        let keys: Vec<String> = extract_typst_res_calls(&stripped)
+            .into_iter()
+            .map(|(_, k)| k)
+            .collect();
+        assert_eq!(keys, vec!["prose_paren_key", "box_key", "real_key"]);
+
+        let assets: Vec<String> = extract_typst_asset_refs(&stripped)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(
+            assets,
+            vec![
+                "../generated/tables/tab_main.typ",
+                "/generated/figures/fig_roc.pdf"
+            ]
+        );
+
+        assert_eq!(
+            resolve_typst_asset_path("chapters/results.typ", "../generated/tables/tab_main.typ"),
+            Some("generated/tables/tab_main.typ".to_owned())
+        );
+        assert_eq!(
+            resolve_typst_asset_path("chapters/results.typ", "/generated/figures/fig_roc.pdf"),
+            Some("generated/figures/fig_roc.pdf".to_owned())
+        );
+        assert_eq!(resolve_typst_asset_path("main.typ", "../outside.pdf"), None);
+
+        let latex_refs = extract_latex_asset_refs(r"\include{generated/tables/tab_main}");
+        assert_eq!(
+            latex_refs,
+            vec![(
+                1,
+                AssetRefKind::LatexInput,
+                "generated/tables/tab_main".to_owned()
+            )]
+        );
     }
 }

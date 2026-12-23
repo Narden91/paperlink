@@ -10,22 +10,20 @@ use walkdir::WalkDir;
 
 use crate::cli::SyncArgs;
 use crate::config::{
-    SUPPORTED_SCHEMA_VERSION, find_paper_root, load_sync_config, path_to_slash_string,
-    resolve_code_dir, strip_verbatim_prefix, validate_dest_within,
+    MANIFEST_FILENAME, SUPPORTED_SCHEMA_VERSION, SyncConfig, find_paper_root, load_sync_config,
+    path_to_slash_string, resolve_code_dir_from, strip_verbatim_prefix, validate_dest_within,
 };
 use crate::error::{PaperlinkError, Result};
 use crate::git::{GitMetadata, inspect_git, require_strict_git};
-use crate::glob_resolve::resolve_all_artifacts;
-use crate::hash::{atomic_copy_file, atomic_write_bytes, sha256_bytes, sha256_file};
-use crate::manifest::{
-    ArtifactCategory, ArtifactEntry, MANIFEST_FILENAME, Manifest, load_manifest, save_manifest,
-};
-use crate::metrics::load_metrics;
-use crate::render::{render_latex, render_typst};
+use crate::glob_resolve::{ResolvedArtifact, resolve_all_artifacts};
+use crate::hash::{atomic_copy_and_hash, atomic_write_bytes, sha256_file};
+use crate::manifest::{ArtifactCategory, ArtifactEntry, Manifest, load_manifest, save_manifest};
+use crate::metrics::{LoadedMetrics, load_metrics};
+use crate::render::render_configured_metrics;
 use crate::time_util::now_utc_rfc3339;
 
 /// Crate version recorded in generated headers and `MANIFEST.json`.
-pub const PAPERLINK_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub use crate::PAPERLINK_VERSION;
 
 /// Action planned or performed for a single path inside `<paper_dir>/<output.dir>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -112,7 +110,8 @@ pub fn run_sync(args: &SyncArgs, cwd: &Path, env_code_dir: Option<&str>) -> Resu
     let canonical_paper =
         fs::canonicalize(&paper_dir).map_err(|e| PaperlinkError::io(&paper_dir, e))?;
     let cfg = load_sync_config(&paper_dir)?;
-    let canonical_code = resolve_code_dir(&paper_dir, args.code.as_deref(), env_code_dir)?;
+    let canonical_code =
+        resolve_code_dir_from(&paper_dir, cwd, args.code.as_deref(), env_code_dir)?;
 
     // Reject output directories that escape paper_dir or land inside code_dir (e.g. via symlink/junction).
     validate_dest_within(&canonical_paper, &canonical_code, &cfg.output.dir)?;
@@ -126,173 +125,55 @@ pub fn run_sync(args: &SyncArgs, cwd: &Path, env_code_dir: Option<&str>) -> Resu
     let loaded_metrics = load_metrics(&canonical_code, &cfg.metrics)?;
 
     let output_dir = paper_dir.join(&cfg.output.dir);
-    let mut planned: Vec<PlannedWrite> = Vec::new();
-    let mut expected_dests: BTreeSet<String> = BTreeSet::new();
+    let existing_canonical_output = if output_dir.exists() {
+        let canonical =
+            fs::canonicalize(&output_dir).map_err(|e| PaperlinkError::io(&output_dir, e))?;
+        if !canonical.starts_with(&canonical_paper) || canonical.starts_with(&canonical_code) {
+            return Err(PaperlinkError::PathTraversal {
+                path: output_dir,
+                reason: "output directory escaped paper_dir or entered code_dir".to_owned(),
+            });
+        }
+        validate_dest_within(&canonical, &canonical_code, Path::new(MANIFEST_FILENAME))?;
+        Some(canonical)
+    } else {
+        None
+    };
 
-    for art in resolved_artifacts {
-        let (src_sha, src_bytes) = sha256_file(&art.source_abs)?;
-        let dest_abs = output_dir.join(&art.dest_rel);
-        let action = classify_write(&dest_abs, &src_sha)?;
-
-        expected_dests.insert(art.dest_slash.clone());
-        planned.push(PlannedWrite {
-            entry: ArtifactEntry {
-                category: art.category,
-                source: art.source_rel,
-                dest: art.dest_slash,
-                sha256: src_sha,
-                bytes: src_bytes,
-            },
-            action,
-            dest_abs,
-            payload: WritePayload::CopyFrom(art.source_abs),
-        });
-    }
-
-    let metrics_source_label: String = loaded_metrics
-        .sources
-        .iter()
-        .map(|s| s.source.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-
-    if cfg.output.target.includes_latex() {
-        let rendered = render_latex(
-            &loaded_metrics.entries,
-            &cfg.metrics.format,
-            PAPERLINK_VERSION,
-            git.as_ref(),
-        );
-        let bytes = rendered.into_bytes();
-        let digest = sha256_bytes(&bytes);
-        let len = bytes.len() as u64;
-        let dest_slash = cfg.metrics.latex_file.clone();
-        let dest_abs = output_dir.join(&dest_slash);
-        let action = classify_write(&dest_abs, &digest)?;
-
-        expected_dests.insert(dest_slash.clone());
-        planned.push(PlannedWrite {
-            entry: ArtifactEntry {
-                category: ArtifactCategory::Metrics,
-                source: metrics_source_label.clone(),
-                dest: dest_slash,
-                sha256: digest,
-                bytes: len,
-            },
-            action,
-            dest_abs,
-            payload: WritePayload::Bytes(bytes),
-        });
-    }
-
-    if cfg.output.target.includes_typst() {
-        let rendered = render_typst(
-            &loaded_metrics.entries,
-            &cfg.metrics.format,
-            PAPERLINK_VERSION,
-            git.as_ref(),
-        );
-        let bytes = rendered.into_bytes();
-        let digest = sha256_bytes(&bytes);
-        let len = bytes.len() as u64;
-        let dest_slash = cfg.metrics.typst_file.clone();
-        let dest_abs = output_dir.join(&dest_slash);
-        let action = classify_write(&dest_abs, &digest)?;
-
-        expected_dests.insert(dest_slash.clone());
-        planned.push(PlannedWrite {
-            entry: ArtifactEntry {
-                category: ArtifactCategory::Metrics,
-                source: metrics_source_label,
-                dest: dest_slash,
-                sha256: digest,
-                bytes: len,
-            },
-            action,
-            dest_abs,
-            payload: WritePayload::Bytes(bytes),
-        });
-    }
-
-    planned.sort_by(|a, b| a.entry.dest.cmp(&b.entry.dest));
+    let (mut planned, expected_dests) = plan_sync_writes(
+        &output_dir,
+        existing_canonical_output.as_deref(),
+        &canonical_code,
+        &cfg,
+        git.as_ref(),
+        resolved_artifacts,
+        &loaded_metrics,
+    )?;
 
     let prune_enabled = cfg.output.prune && !args.no_prune;
     let prune_targets = if prune_enabled && output_dir.is_dir() {
-        collect_prune_targets(&output_dir, &expected_dests)?
+        let targets = collect_prune_targets(&output_dir, &expected_dests)?;
+        if let Some(ref canonical_output) = existing_canonical_output {
+            for (rel_slash, _) in &targets {
+                validate_dest_within(canonical_output, &canonical_code, Path::new(rel_slash))?;
+            }
+        }
+        targets
     } else {
         Vec::new()
     };
 
     let mut manifest_updated = false;
     if !args.dry_run {
-        fs::create_dir_all(&output_dir).map_err(|e| PaperlinkError::io(&output_dir, e))?;
-        let canonical_output =
-            fs::canonicalize(&output_dir).map_err(|e| PaperlinkError::io(&output_dir, e))?;
-        if !canonical_output.starts_with(&canonical_paper)
-            || canonical_output.starts_with(&canonical_code)
-        {
-            return Err(PaperlinkError::PathTraversal {
-                path: output_dir,
-                reason: "output directory escaped paper_dir or entered code_dir".to_owned(),
-            });
-        }
-
-        // Validate every destination and prune path before performing any writes or deletes.
-        for item in &planned {
-            let rel_dest = Path::new(&item.entry.dest);
-            validate_dest_within(&canonical_output, &canonical_code, rel_dest)?;
-        }
-        for (rel_slash, _) in &prune_targets {
-            validate_dest_within(&canonical_output, &canonical_code, Path::new(rel_slash))?;
-        }
-        validate_dest_within(
-            &canonical_output,
+        manifest_updated = apply_sync_writes(
+            &canonical_paper,
             &canonical_code,
-            Path::new(MANIFEST_FILENAME),
+            &output_dir,
+            git.as_ref(),
+            loaded_metrics.sources,
+            &mut planned,
+            &prune_targets,
         )?;
-
-        for item in &planned {
-            if matches!(item.action, SyncActionKind::Create | SyncActionKind::Update) {
-                match &item.payload {
-                    WritePayload::CopyFrom(src) => {
-                        let _ = atomic_copy_file(src, &item.dest_abs)?;
-                    }
-                    WritePayload::Bytes(bytes) => {
-                        atomic_write_bytes(&item.dest_abs, bytes)?;
-                    }
-                }
-            }
-        }
-
-        for (_, abs_path) in &prune_targets {
-            if abs_path.exists() {
-                fs::remove_file(abs_path).map_err(|e| PaperlinkError::io(abs_path, e))?;
-            }
-        }
-
-        if !prune_targets.is_empty() {
-            remove_empty_subdirs(&output_dir)?;
-        }
-
-        let mut new_manifest = Manifest {
-            schema_version: SUPPORTED_SCHEMA_VERSION,
-            paperlink_version: PAPERLINK_VERSION.to_owned(),
-            synced_at: now_utc_rfc3339(),
-            git: git.clone(),
-            metrics_sources: loaded_metrics.sources,
-            artifacts: planned.iter().map(|p| p.entry.clone()).collect(),
-        };
-        new_manifest.sort_deterministic();
-
-        let existing_manifest = load_manifest(&output_dir)?;
-        let need_write_manifest = match existing_manifest {
-            Some(ref old) => !old.same_content(&new_manifest) || !prune_targets.is_empty(),
-            None => true,
-        };
-        if need_write_manifest {
-            let _ = save_manifest(&output_dir, &mut new_manifest)?;
-            manifest_updated = true;
-        }
     }
 
     let mut actions: Vec<SyncActionItem> = planned
@@ -329,6 +210,168 @@ pub fn run_sync(args: &SyncArgs, cwd: &Path, env_code_dir: Option<&str>) -> Resu
     })
 }
 
+fn plan_sync_writes(
+    output_dir: &Path,
+    existing_canonical_output: Option<&Path>,
+    canonical_code: &Path,
+    cfg: &SyncConfig,
+    git: Option<&GitMetadata>,
+    resolved_artifacts: Vec<ResolvedArtifact>,
+    loaded_metrics: &LoadedMetrics,
+) -> Result<(Vec<PlannedWrite>, BTreeSet<String>)> {
+    let mut planned: Vec<PlannedWrite> = Vec::new();
+    let mut expected_dests: BTreeSet<String> = BTreeSet::new();
+
+    for art in resolved_artifacts {
+        if let Some(canonical_output) = existing_canonical_output {
+            validate_dest_within(canonical_output, canonical_code, &art.dest_rel)?;
+        }
+        let (src_sha, src_bytes) = sha256_file(&art.source_abs)?;
+        let dest_abs = output_dir.join(&art.dest_rel);
+        let action = classify_write(&dest_abs, &src_sha)?;
+
+        expected_dests.insert(art.dest_slash.clone());
+        planned.push(PlannedWrite {
+            entry: ArtifactEntry {
+                category: art.category,
+                source: art.source_rel,
+                dest: art.dest_slash,
+                sha256: src_sha,
+                bytes: src_bytes,
+            },
+            action,
+            dest_abs,
+            payload: WritePayload::CopyFrom(art.source_abs),
+        });
+    }
+
+    let metrics_source_label: String = loaded_metrics
+        .sources
+        .iter()
+        .map(|s| s.source.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    for rendered in render_configured_metrics(cfg, &loaded_metrics.entries, PAPERLINK_VERSION, git)
+    {
+        if let Some(canonical_output) = existing_canonical_output {
+            validate_dest_within(
+                canonical_output,
+                canonical_code,
+                Path::new(&rendered.dest_slash),
+            )?;
+        }
+        let len = rendered.bytes.len() as u64;
+        let dest_abs = output_dir.join(&rendered.dest_slash);
+        let action = classify_write(&dest_abs, &rendered.sha256)?;
+
+        expected_dests.insert(rendered.dest_slash.clone());
+        planned.push(PlannedWrite {
+            entry: ArtifactEntry {
+                category: ArtifactCategory::Metrics,
+                source: metrics_source_label.clone(),
+                dest: rendered.dest_slash,
+                sha256: rendered.sha256,
+                bytes: len,
+            },
+            action,
+            dest_abs,
+            payload: WritePayload::Bytes(rendered.bytes),
+        });
+    }
+
+    planned.sort_by(|a, b| a.entry.dest.cmp(&b.entry.dest));
+    Ok((planned, expected_dests))
+}
+
+fn apply_sync_writes(
+    canonical_paper: &Path,
+    canonical_code: &Path,
+    output_dir: &Path,
+    git: Option<&GitMetadata>,
+    metrics_sources: Vec<crate::manifest::MetricsSourceDigest>,
+    planned: &mut [PlannedWrite],
+    prune_targets: &[(String, PathBuf)],
+) -> Result<bool> {
+    fs::create_dir_all(output_dir).map_err(|e| PaperlinkError::io(output_dir, e))?;
+    let canonical_output =
+        fs::canonicalize(output_dir).map_err(|e| PaperlinkError::io(output_dir, e))?;
+    if !canonical_output.starts_with(canonical_paper)
+        || canonical_output.starts_with(canonical_code)
+    {
+        return Err(PaperlinkError::PathTraversal {
+            path: output_dir.to_path_buf(),
+            reason: "output directory escaped paper_dir or entered code_dir".to_owned(),
+        });
+    }
+
+    // Validate every destination, prune target, and manifest path before modifying disk.
+    for item in planned.iter() {
+        validate_dest_within(
+            &canonical_output,
+            canonical_code,
+            Path::new(&item.entry.dest),
+        )?;
+    }
+    for (rel_slash, _) in prune_targets {
+        validate_dest_within(&canonical_output, canonical_code, Path::new(rel_slash))?;
+    }
+    validate_dest_within(
+        &canonical_output,
+        canonical_code,
+        Path::new(MANIFEST_FILENAME),
+    )?;
+
+    // Read existing manifest before mutating disk so corrupt or newer-schema manifests fail cleanly.
+    let existing_manifest = load_manifest(output_dir)?;
+
+    for item in planned.iter_mut() {
+        if matches!(item.action, SyncActionKind::Create | SyncActionKind::Update) {
+            match &item.payload {
+                WritePayload::CopyFrom(src) => {
+                    // Hash the exact bytes written so MANIFEST.json never drifts if `src` changes mid-sync.
+                    let (written_sha, written_bytes) = atomic_copy_and_hash(src, &item.dest_abs)?;
+                    item.entry.sha256 = written_sha;
+                    item.entry.bytes = written_bytes;
+                }
+                WritePayload::Bytes(bytes) => {
+                    atomic_write_bytes(&item.dest_abs, bytes)?;
+                }
+            }
+        }
+    }
+
+    for (_, abs_path) in prune_targets {
+        if abs_path.exists() {
+            fs::remove_file(abs_path).map_err(|e| PaperlinkError::io(abs_path, e))?;
+        }
+    }
+
+    if !prune_targets.is_empty() {
+        remove_empty_subdirs(output_dir, &canonical_output)?;
+    }
+
+    let mut new_manifest = Manifest {
+        schema_version: SUPPORTED_SCHEMA_VERSION,
+        paperlink_version: PAPERLINK_VERSION.to_owned(),
+        synced_at: now_utc_rfc3339(),
+        git: git.cloned(),
+        metrics_sources,
+        artifacts: planned.iter().map(|p| p.entry.clone()).collect(),
+    };
+    new_manifest.sort_deterministic();
+
+    let need_write_manifest = match existing_manifest {
+        Some(ref old) => !old.same_content(&new_manifest) || !prune_targets.is_empty(),
+        None => true,
+    };
+    if need_write_manifest {
+        let _ = save_manifest(output_dir, &mut new_manifest)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn classify_write(dest_abs: &Path, expected_sha: &str) -> Result<SyncActionKind> {
     if !dest_abs.exists() {
         return Ok(SyncActionKind::Create);
@@ -348,19 +391,7 @@ fn collect_prune_targets(
 ) -> Result<Vec<(String, PathBuf)>> {
     let mut stale: Vec<(String, PathBuf)> = Vec::new();
     for entry_res in WalkDir::new(output_dir).follow_links(false) {
-        let entry = entry_res.map_err(|e| {
-            let path = e.path().map(Path::to_path_buf);
-            match e.into_io_error() {
-                Some(io_err) => PaperlinkError::Io {
-                    path,
-                    source: io_err,
-                },
-                None => PaperlinkError::Io {
-                    path,
-                    source: std::io::Error::other("directory walk failed"),
-                },
-            }
-        })?;
+        let entry = entry_res?;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -377,22 +408,10 @@ fn collect_prune_targets(
     Ok(stale)
 }
 
-fn remove_empty_subdirs(output_dir: &Path) -> Result<()> {
+fn remove_empty_subdirs(output_dir: &Path, canonical_output: &Path) -> Result<()> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for entry_res in WalkDir::new(output_dir).follow_links(false) {
-        let entry = entry_res.map_err(|e| {
-            let path = e.path().map(Path::to_path_buf);
-            match e.into_io_error() {
-                Some(io_err) => PaperlinkError::Io {
-                    path,
-                    source: io_err,
-                },
-                None => PaperlinkError::Io {
-                    path,
-                    source: std::io::Error::other("directory walk failed"),
-                },
-            }
-        })?;
+        let entry = entry_res?;
         if entry.file_type().is_dir() && entry.path() != output_dir {
             dirs.push(entry.into_path());
         }
@@ -401,6 +420,12 @@ fn remove_empty_subdirs(output_dir: &Path) -> Result<()> {
     // Remove deepest directories first so newly emptied parents can also be removed.
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for dir in dirs {
+        let Ok(canon) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !canon.starts_with(canonical_output) || canon == canonical_output {
+            continue;
+        }
         let is_empty = fs::read_dir(&dir)
             .map_err(|e| PaperlinkError::io(&dir, e))?
             .next()

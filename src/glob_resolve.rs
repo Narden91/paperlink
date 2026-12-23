@@ -1,17 +1,18 @@
 //! Glob expansion, path boundary validation, and destination collision detection.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use globset::GlobBuilder;
 use walkdir::WalkDir;
 
 use crate::config::{
-    SyncConfig, is_drive_prefix_segment, path_to_slash_string, validate_relative_path,
-    validate_source_within,
+    MANIFEST_FILENAME, SyncConfig, is_drive_prefix_segment, path_to_slash_string,
+    validate_relative_path, validate_source_within,
 };
 use crate::error::{PaperlinkError, Result};
-use crate::manifest::{ArtifactCategory, MANIFEST_FILENAME};
+use crate::manifest::ArtifactCategory;
 
 /// One resolved copy rule mapping a validated source file inside `code_dir`
 /// to a unique destination inside `<paper_dir>/<output.dir>`.
@@ -42,6 +43,7 @@ pub fn resolve_all_artifacts(
     cfg: &SyncConfig,
 ) -> Result<Vec<ResolvedArtifact>> {
     let mut by_dest: BTreeMap<String, ResolvedArtifact> = BTreeMap::new();
+    let mut seen_ci: BTreeMap<String, String> = BTreeMap::new();
     let reserved = reserved_destinations(cfg);
 
     let sections: [(ArtifactCategory, &BTreeMap<String, String>); 3] = [
@@ -60,6 +62,7 @@ pub fn resolve_all_artifacts(
                     dest_spec,
                     &reserved,
                     &mut by_dest,
+                    &mut seen_ci,
                 )?;
             } else {
                 resolve_exact_rule(
@@ -69,6 +72,7 @@ pub fn resolve_all_artifacts(
                     dest_spec,
                     &reserved,
                     &mut by_dest,
+                    &mut seen_ci,
                 )?;
             }
         }
@@ -93,6 +97,9 @@ pub fn collect_watch_roots(canonical_code_dir: &Path, cfg: &SyncConfig) -> Vec<P
 
     for pattern in all_patterns {
         let candidate = if is_glob_pattern(pattern) {
+            if validate_glob_pattern_safety(pattern).is_err() {
+                continue;
+            }
             let norm = normalize_pattern(pattern);
             let prefix = longest_non_glob_prefix(&norm);
             if prefix.is_empty() {
@@ -101,13 +108,19 @@ pub fn collect_watch_roots(canonical_code_dir: &Path, cfg: &SyncConfig) -> Vec<P
                 canonical_code_dir.join(prefix)
             }
         } else {
-            let p = canonical_code_dir.join(pattern);
-            p.parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| canonical_code_dir.to_path_buf())
+            let Ok(rel) = validate_relative_path(Path::new(pattern)) else {
+                continue;
+            };
+            if rel.as_os_str().is_empty() {
+                canonical_code_dir.to_path_buf()
+            } else {
+                let p = canonical_code_dir.join(rel);
+                p.parent()
+                    .map_or_else(|| canonical_code_dir.to_path_buf(), Path::to_path_buf)
+            }
         };
 
-        // Walk upward until an existing directory inside `canonical_code_dir` is found.
+        // Walk upward until an existing directory canonicalizing inside `canonical_code_dir` is found.
         let mut probe = candidate;
         while !probe.is_dir() {
             if !probe.pop() || !probe.starts_with(canonical_code_dir) {
@@ -115,8 +128,10 @@ pub fn collect_watch_roots(canonical_code_dir: &Path, cfg: &SyncConfig) -> Vec<P
                 break;
             }
         }
-        if probe.starts_with(canonical_code_dir) {
-            dirs.insert(probe);
+        if let Ok(canonical_probe) = fs::canonicalize(&probe) {
+            if canonical_probe.starts_with(canonical_code_dir) {
+                dirs.insert(canonical_probe);
+            }
         }
     }
 
@@ -129,22 +144,26 @@ pub fn collect_watch_roots(canonical_code_dir: &Path, cfg: &SyncConfig) -> Vec<P
 
 fn reserved_destinations(cfg: &SyncConfig) -> BTreeMap<String, String> {
     let mut reserved = BTreeMap::new();
-    reserved.insert(MANIFEST_FILENAME.to_owned(), MANIFEST_FILENAME.to_owned());
+    reserved.insert(
+        MANIFEST_FILENAME.to_ascii_lowercase(),
+        MANIFEST_FILENAME.to_owned(),
+    );
     if cfg.output.target.includes_latex() {
         reserved.insert(
-            cfg.metrics.latex_file.clone(),
+            cfg.metrics.latex_file.to_ascii_lowercase(),
             format!("metrics ({})", cfg.metrics.latex_file),
         );
     }
     if cfg.output.target.includes_typst() {
         reserved.insert(
-            cfg.metrics.typst_file.clone(),
+            cfg.metrics.typst_file.to_ascii_lowercase(),
             format!("metrics ({})", cfg.metrics.typst_file),
         );
     }
     reserved
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_exact_rule(
     canonical_code_dir: &Path,
     category: ArtifactCategory,
@@ -152,6 +171,7 @@ fn resolve_exact_rule(
     dest_str: &str,
     reserved: &BTreeMap<String, String>,
     by_dest: &mut BTreeMap<String, ResolvedArtifact>,
+    seen_ci: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     let src_rel_path = validate_relative_path(Path::new(src_str))?;
     if src_rel_path.as_os_str().is_empty() {
@@ -181,6 +201,7 @@ fn resolve_exact_rule(
     insert_artifact(
         reserved,
         by_dest,
+        seen_ci,
         ResolvedArtifact {
             category,
             source_rel,
@@ -191,6 +212,7 @@ fn resolve_exact_rule(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_glob_rule(
     canonical_code_dir: &Path,
     category: ArtifactCategory,
@@ -198,6 +220,7 @@ fn resolve_glob_rule(
     dest_spec: &str,
     reserved: &BTreeMap<String, String>,
     by_dest: &mut BTreeMap<String, ResolvedArtifact>,
+    seen_ci: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     validate_glob_pattern_safety(src_pattern)?;
 
@@ -239,21 +262,9 @@ fn resolve_glob_rule(
     // Confirm the walk root itself does not escape via symlink.
     let _ = validate_source_within(canonical_code_dir, &walk_root)?;
 
-    let mut matched: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    let mut hits: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     for entry_res in WalkDir::new(&walk_root).follow_links(false) {
-        let entry = entry_res.map_err(|e| {
-            let path = e.path().map(Path::to_path_buf);
-            match e.into_io_error() {
-                Some(io_err) => PaperlinkError::Io {
-                    path,
-                    source: io_err,
-                },
-                None => PaperlinkError::Io {
-                    path,
-                    source: std::io::Error::other("directory walk failed"),
-                },
-            }
-        })?;
+        let entry = entry_res?;
 
         let ft = entry.file_type();
         if !ft.is_file() && !ft.is_symlink() {
@@ -282,18 +293,18 @@ fn resolve_glob_rule(
                 .to_path_buf()
         };
         let clean_tail = validate_relative_path(&tail)?;
-        matched.push((rel_slash, canonical_src, clean_tail));
+        hits.push((rel_slash, canonical_src, clean_tail));
     }
 
-    if matched.is_empty() {
+    if hits.is_empty() {
         return Err(PaperlinkError::EmptyGlob {
             pattern: src_pattern.to_owned(),
         });
     }
 
-    matched.sort_by(|a, b| a.0.cmp(&b.0));
+    hits.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for (source_rel, source_abs, tail) in matched {
+    for (source_rel, source_abs, tail) in hits {
         let mut combined = dest_dir_rel.clone();
         combined.push(&tail);
         let dest_rel = prefix_category_dest(category, &combined);
@@ -302,6 +313,7 @@ fn resolve_glob_rule(
         insert_artifact(
             reserved,
             by_dest,
+            seen_ci,
             ResolvedArtifact {
                 category,
                 source_rel,
@@ -318,22 +330,25 @@ fn resolve_glob_rule(
 fn insert_artifact(
     reserved: &BTreeMap<String, String>,
     by_dest: &mut BTreeMap<String, ResolvedArtifact>,
+    seen_ci: &mut BTreeMap<String, String>,
     artifact: ResolvedArtifact,
 ) -> Result<()> {
-    if let Some(owner) = reserved.get(&artifact.dest_slash) {
+    let dest_key_ci = artifact.dest_slash.to_ascii_lowercase();
+    if let Some(owner) = reserved.get(&dest_key_ci) {
         return Err(PaperlinkError::DestinationCollision {
             dest: PathBuf::from(&artifact.dest_slash),
             first: PathBuf::from(owner),
             second: PathBuf::from(&artifact.source_rel),
         });
     }
-    if let Some(existing) = by_dest.get(&artifact.dest_slash) {
+    if let Some(existing_source) = seen_ci.get(&dest_key_ci) {
         return Err(PaperlinkError::DestinationCollision {
             dest: PathBuf::from(&artifact.dest_slash),
-            first: PathBuf::from(&existing.source_rel),
+            first: PathBuf::from(existing_source),
             second: PathBuf::from(&artifact.source_rel),
         });
     }
+    seen_ci.insert(dest_key_ci, artifact.source_rel.clone());
     by_dest.insert(artifact.dest_slash.clone(), artifact);
     Ok(())
 }
@@ -376,8 +391,12 @@ fn validate_glob_pattern_safety(pattern: &str) -> Result<()> {
 }
 
 fn normalize_pattern(pattern: &str) -> String {
-    let slash = pattern.replace('\\', "/");
-    slash.trim_start_matches("./").to_owned()
+    pattern
+        .replace('\\', "/")
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn longest_non_glob_prefix(normalized_pattern: &str) -> String {
@@ -492,5 +511,51 @@ mod tests {
             resolve_all_artifacts(&canonical, &cfg),
             Err(PaperlinkError::PathTraversal { .. })
         ));
+    }
+
+    #[test]
+    fn rejects_case_insensitive_collisions_and_normalizes_dot_segments() {
+        let dir = TempDir::new().unwrap();
+        let canonical = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(dir.path().join("outputs")).unwrap();
+        fs::write(dir.path().join("outputs/a.pdf"), b"a").unwrap();
+        fs::write(dir.path().join("outputs/b.pdf"), b"b").unwrap();
+
+        let mut cfg = base_config();
+        cfg.figures
+            .insert("outputs/a.pdf".to_owned(), "Fig.pdf".to_owned());
+        cfg.figures
+            .insert("outputs/b.pdf".to_owned(), "fig.pdf".to_owned());
+        assert!(matches!(
+            resolve_all_artifacts(&canonical, &cfg),
+            Err(PaperlinkError::DestinationCollision { .. })
+        ));
+
+        let mut cfg_dot = base_config();
+        cfg_dot
+            .figures
+            .insert("outputs/./*.pdf".to_owned(), "figs/".to_owned());
+        let resolved = resolve_all_artifacts(&canonical, &cfg_dot).unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].dest_slash, "figures/figs/a.pdf");
+    }
+
+    #[test]
+    fn collect_watch_roots_ignores_traversal_patterns() {
+        let dir = TempDir::new().unwrap();
+        let code = dir.path().join("code");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&code).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let canonical_code = fs::canonicalize(&code).unwrap();
+
+        let mut cfg = base_config();
+        cfg.figures
+            .insert("../outside/secret.pdf".to_owned(), "secret.pdf".to_owned());
+        cfg.figures
+            .insert("../outside/*.pdf".to_owned(), "out/".to_owned());
+
+        let roots = collect_watch_roots(&canonical_code, &cfg);
+        assert_eq!(roots, vec![canonical_code]);
     }
 }

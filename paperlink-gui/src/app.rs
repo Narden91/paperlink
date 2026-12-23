@@ -7,6 +7,7 @@ use std::thread;
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 use paperlink::cli::SyncArgs;
 use paperlink::config::CODE_DIR_ENV_VAR;
+use paperlink::git::{GitMetadata, inspect_git};
 
 use crate::actions::{
     CreateForm, CreatePreview, LogLevel, LogLine, ManageForm, ManuscriptOverview, TaskResult,
@@ -43,6 +44,9 @@ pub struct PaperlinkApp {
     templates: Vec<TemplateChoice>,
     create_form: CreateForm,
     create_preview: CreatePreview,
+    cached_git_code_dir: Option<PathBuf>,
+    cached_git: Option<GitMetadata>,
+    git_rx: Option<Receiver<(PathBuf, Option<GitMetadata>)>>,
     manage_form: ManageForm,
     manage_overview: ManuscriptOverview,
     busy_label: Option<String>,
@@ -51,16 +55,22 @@ pub struct PaperlinkApp {
 }
 
 impl PaperlinkApp {
+    #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let dark_mode = false;
         apply_visuals(&cc.egui_ctx, dark_mode);
 
         let templates = load_template_choices(None);
         let mut create_form = CreateForm::default();
-        if let Some(first) = templates.first() {
-            create_form.selected_template = first.name.clone();
+        if !templates
+            .iter()
+            .any(|t| t.name == create_form.selected_template)
+        {
+            if let Some(first) = templates.first() {
+                create_form.selected_template.clone_from(&first.name);
+            }
         }
-        let create_preview = create_form.preview();
+        let (create_preview, _) = create_form.preview_with_git(None);
         let manage_form = ManageForm::default();
         let manage_overview = manage_form.inspect();
 
@@ -70,6 +80,9 @@ impl PaperlinkApp {
             templates,
             create_form,
             create_preview,
+            cached_git_code_dir: None,
+            cached_git: None,
+            git_rx: None,
             manage_form,
             manage_overview,
             busy_label: None,
@@ -93,6 +106,7 @@ impl PaperlinkApp {
     pub fn load_create_preview_state(&mut self, form: CreateForm, preview: CreatePreview) {
         self.create_form = form;
         self.create_preview = preview;
+        self.git_rx = None;
         self.last_result = None;
     }
 
@@ -108,15 +122,54 @@ impl PaperlinkApp {
         self.last_result = result;
     }
 
-    fn refresh_create_preview(&mut self) {
-        self.create_preview = self.create_form.preview();
+    fn refresh_create_preview(&mut self, ctx: &egui::Context) {
+        let (mut preview, canonical_code) = self.create_form.preview_with_git(None);
+        if canonical_code == self.cached_git_code_dir {
+            preview.code_git.clone_from(&self.cached_git);
+        } else {
+            self.cached_git_code_dir.clone_from(&canonical_code);
+            self.cached_git = None;
+            self.git_rx = None;
+            if let Some(canon) = canonical_code {
+                let (tx, rx) = mpsc::channel();
+                let ctx_clone = ctx.clone();
+                self.git_rx = Some(rx);
+                thread::spawn(move || {
+                    let git = inspect_git(&canon).ok().flatten();
+                    let _ = tx.send((canon, git));
+                    ctx_clone.request_repaint();
+                });
+            }
+        }
+        self.create_preview = preview;
     }
 
     fn refresh_manage_overview(&mut self) {
         self.manage_overview = self.manage_form.inspect();
     }
 
+    fn poll_git_probe(&mut self) {
+        let result = {
+            let Some(ref rx) = self.git_rx else {
+                return;
+            };
+            match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+            }
+        };
+        self.git_rx = None;
+        if let Some((canon, git)) = result {
+            if self.cached_git_code_dir.as_ref() == Some(&canon) {
+                self.cached_git.clone_from(&git);
+                self.create_preview.code_git = git;
+            }
+        }
+    }
+
     fn poll_worker(&mut self, ctx: &egui::Context) {
+        self.poll_git_probe();
         let msg = {
             let Some(ref rx) = self.rx else {
                 return;
@@ -150,12 +203,12 @@ impl PaperlinkApp {
                         PickerTarget::CreateCode => {
                             self.create_form.code_dir = s;
                             self.create_form.sync_defaults_from_code_dir();
-                            self.refresh_create_preview();
+                            self.refresh_create_preview(ctx);
                         }
                         PickerTarget::CreateParent => {
                             self.create_form.parent_dir = s;
                             self.create_form.parent_dir_custom = true;
-                            self.refresh_create_preview();
+                            self.refresh_create_preview(ctx);
                         }
                         PickerTarget::ManagePaper => {
                             self.manage_form.paper_dir = s;
@@ -173,7 +226,8 @@ impl PaperlinkApp {
             }
             WorkerMessage::TaskFinished(result) => {
                 self.last_result = Some(result);
-                self.refresh_create_preview();
+                self.cached_git_code_dir = None;
+                self.refresh_create_preview(ctx);
                 self.refresh_manage_overview();
             }
         }
@@ -293,8 +347,31 @@ impl PaperlinkApp {
         let palette = Palette::for_mode(self.dark_mode);
         let mut form_changed = false;
 
-        // Card 1: Research Codebase
-        section_card(ui, &palette, "1. Research Codebase (read-only)", |ui| {
+        form_changed |= self.render_codebase_card(ui, ctx, &palette);
+        ui.add_space(12.0);
+        form_changed |= self.render_destination_card(ui, ctx, &palette);
+        ui.add_space(12.0);
+        form_changed |= self.render_template_card(ui, &palette);
+
+        if form_changed {
+            self.refresh_create_preview(ctx);
+        }
+
+        self.render_create_validation_messages(ui, &palette);
+        ui.add_space(12.0);
+        self.render_create_actions(ui, ctx, &palette);
+    }
+
+    fn render_codebase_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+    ) -> bool {
+        let mut changed = false;
+        let busy = self.is_busy();
+        let mut pick_code = false;
+        section_card(ui, palette, "1. Research Codebase (read-only)", |ui| {
             ui.label(
                 RichText::new("paperlink never writes files or Git metadata inside this folder.")
                     .size(12.0)
@@ -303,38 +380,37 @@ impl PaperlinkApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let edit = ui.add_sized(
-                    [ui.available_width() - 96.0, 28.0],
+                    [(ui.available_width() - 96.0).max(80.0), 28.0],
                     egui::TextEdit::singleline(&mut self.create_form.code_dir)
                         .hint_text("Select or paste path to your research codebase..."),
                 );
                 if edit.changed() {
                     self.create_form.sync_defaults_from_code_dir();
-                    form_changed = true;
+                    changed = true;
                 }
                 if ui
                     .add_enabled(
-                        !self.is_busy(),
+                        !busy,
                         egui::Button::new("Browse...").min_size(Vec2::new(86.0, 28.0)),
                     )
                     .clicked()
                 {
-                    self.pick_folder(
-                        ctx,
-                        PickerTarget::CreateCode,
-                        "Select Research Codebase Folder",
-                    );
+                    pick_code = true;
                 }
             });
 
             if self.create_preview.code_dir_valid {
                 ui.add_space(4.0);
-                let git_note = match &self.create_preview.code_git {
-                    Some(g) => format!(
+                let git_note = if self.git_rx.is_some() {
+                    "Checking Git status...".to_owned()
+                } else if let Some(ref g) = self.create_preview.code_git {
+                    format!(
                         "Git repo ({}, {})",
                         g.branch.as_deref().unwrap_or("HEAD"),
                         if g.dirty { "dirty" } else { "clean" }
-                    ),
-                    None => "Not a Git repository".to_owned(),
+                    )
+                } else {
+                    "Not a Git repository".to_owned()
                 };
                 ui.label(
                     RichText::new(format!("Valid codebase directory — {git_note}"))
@@ -343,11 +419,26 @@ impl PaperlinkApp {
                 );
             }
         });
+        if pick_code {
+            self.pick_folder(
+                ctx,
+                PickerTarget::CreateCode,
+                "Select Research Codebase Folder",
+            );
+        }
+        changed
+    }
 
-        ui.add_space(12.0);
-
-        // Card 2: Manuscript Destination
-        section_card(ui, &palette, "2. Manuscript Destination", |ui| {
+    fn render_destination_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+    ) -> bool {
+        let mut changed = false;
+        let busy = self.is_busy();
+        let mut pick_parent = false;
+        section_card(ui, palette, "2. Manuscript Destination", |ui| {
             ui.label(
                 RichText::new("Choose the folder where the new manuscript folder will be created.")
                     .size(12.0)
@@ -356,22 +447,22 @@ impl PaperlinkApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let edit = ui.add_sized(
-                    [ui.available_width() - 96.0, 28.0],
+                    [(ui.available_width() - 96.0).max(80.0), 28.0],
                     egui::TextEdit::singleline(&mut self.create_form.parent_dir)
                         .hint_text("Parent folder for the manuscript directory..."),
                 );
                 if edit.changed() {
                     self.create_form.parent_dir_custom = true;
-                    form_changed = true;
+                    changed = true;
                 }
                 if ui
                     .add_enabled(
-                        !self.is_busy(),
+                        !busy,
                         egui::Button::new("Browse...").min_size(Vec2::new(86.0, 28.0)),
                     )
                     .clicked()
                 {
-                    self.pick_folder(ctx, PickerTarget::CreateParent, "Select Destination Folder");
+                    pick_parent = true;
                 }
             });
 
@@ -383,14 +474,14 @@ impl PaperlinkApp {
                         .color(palette.text_muted),
                 );
                 let name_edit = cols[0].add_sized(
-                    [cols[0].available_width() - 8.0, 26.0],
+                    [(cols[0].available_width() - 8.0).max(80.0), 26.0],
                     egui::TextEdit::singleline(&mut self.create_form.study_name)
                         .hint_text("e.g. my-study"),
                 );
                 if name_edit.changed() {
                     self.create_form.study_name_custom = true;
                     self.create_form.sync_folder_from_study_name();
-                    form_changed = true;
+                    changed = true;
                 }
 
                 cols[1].label(
@@ -399,13 +490,13 @@ impl PaperlinkApp {
                         .color(palette.text_muted),
                 );
                 let folder_edit = cols[1].add_sized(
-                    [cols[1].available_width(), 26.0],
+                    [cols[1].available_width().max(80.0), 26.0],
                     egui::TextEdit::singleline(&mut self.create_form.folder_name)
                         .hint_text("e.g. my-study-paper"),
                 );
                 if folder_edit.changed() {
                     self.create_form.folder_name_custom = true;
-                    form_changed = true;
+                    changed = true;
                 }
             });
 
@@ -440,18 +531,22 @@ impl PaperlinkApp {
                     });
             }
         });
+        if pick_parent {
+            self.pick_folder(ctx, PickerTarget::CreateParent, "Select Destination Folder");
+        }
+        changed
+    }
 
-        ui.add_space(12.0);
-
-        // Card 3: Manuscript Template & Options
-        section_card(ui, &palette, "3. Manuscript Template", |ui| {
+    fn render_template_card(&mut self, ui: &mut egui::Ui, palette: &Palette) -> bool {
+        let mut changed = false;
+        section_card(ui, palette, "3. Manuscript Template", |ui| {
             ui.horizontal_wrapped(|ui| {
                 for tpl in &self.templates {
                     let selected = self.create_form.selected_template == tpl.name;
                     let label = format!("{}  ({})", tpl.name, tpl.source.as_str());
-                    if tab_pill(ui, &palette, selected, &label).clicked() {
-                        self.create_form.selected_template = tpl.name.clone();
-                        form_changed = true;
+                    if tab_pill(ui, palette, selected, &label).clicked() {
+                        self.create_form.selected_template.clone_from(&tpl.name);
+                        changed = true;
                     }
                 }
                 if ui.small_button("Refresh").clicked() {
@@ -480,7 +575,7 @@ impl PaperlinkApp {
                     .checkbox(&mut self.create_form.init_git, "Initialize Git repo")
                     .changed()
                 {
-                    form_changed = true;
+                    changed = true;
                 }
                 if ui
                     .checkbox(
@@ -489,7 +584,7 @@ impl PaperlinkApp {
                     )
                     .changed()
                 {
-                    form_changed = true;
+                    changed = true;
                 }
                 ui.checkbox(&mut self.create_form.run_initial_sync, "Run initial sync");
                 if ui
@@ -499,37 +594,35 @@ impl PaperlinkApp {
                     )
                     .changed()
                 {
-                    form_changed = true;
+                    changed = true;
                 }
             });
         });
+        changed
+    }
 
-        if form_changed {
-            self.refresh_create_preview();
+    fn render_create_validation_messages(&self, ui: &mut egui::Ui, palette: &Palette) {
+        if self.create_preview.errors.is_empty() && self.create_preview.warnings.is_empty() {
+            return;
         }
-
-        // Validation errors / warnings
-        if !self.create_preview.errors.is_empty() || !self.create_preview.warnings.is_empty() {
-            ui.add_space(8.0);
-            for err in &self.create_preview.errors {
-                ui.label(
-                    RichText::new(format!("• {err}"))
-                        .size(12.0)
-                        .color(palette.error),
-                );
-            }
-            for warn in &self.create_preview.warnings {
-                ui.label(
-                    RichText::new(format!("• {warn}"))
-                        .size(12.0)
-                        .color(palette.warn),
-                );
-            }
+        ui.add_space(8.0);
+        for err in &self.create_preview.errors {
+            ui.label(
+                RichText::new(format!("• {err}"))
+                    .size(12.0)
+                    .color(palette.error),
+            );
         }
+        for warn in &self.create_preview.warnings {
+            ui.label(
+                RichText::new(format!("• {warn}"))
+                    .size(12.0)
+                    .color(palette.warn),
+            );
+        }
+    }
 
-        ui.add_space(12.0);
-
-        // Action Buttons
+    fn render_create_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &Palette) {
         ui.horizontal(|ui| {
             let can_create = !self.is_busy() && self.create_preview.is_ready();
             let create_btn = egui::Button::new(
@@ -545,7 +638,10 @@ impl PaperlinkApp {
             .min_size(Vec2::new(165.0, 34.0));
 
             if ui.add_enabled(can_create, create_btn).clicked() {
-                if let Some(init_args) = self.create_form.to_init_args() {
+                if let Some(init_args) = self
+                    .create_form
+                    .to_init_args_from_preview(&self.create_preview)
+                {
                     let run_initial_sync = self.create_form.run_initial_sync;
                     let cwd = current_dir_fallback();
                     self.spawn_task(ctx, "Creating manuscript...", move || {
@@ -566,7 +662,7 @@ impl PaperlinkApp {
                     selected_template,
                     ..Default::default()
                 };
-                self.refresh_create_preview();
+                self.refresh_create_preview(ctx);
                 self.last_result = None;
             }
         });
@@ -574,12 +670,25 @@ impl PaperlinkApp {
 
     fn render_manage_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let palette = Palette::for_mode(self.dark_mode);
-        let mut dir_changed = false;
+        self.render_manage_repo_card(ui, ctx, &palette);
+        ui.add_space(12.0);
+        self.render_manage_actions_card(ui, ctx, &palette);
+    }
 
-        section_card(ui, &palette, "Manuscript Repository", |ui| {
+    fn render_manage_repo_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+    ) {
+        let mut dir_changed = false;
+        let busy = self.is_busy();
+        let mut pick_paper = false;
+
+        section_card(ui, palette, "Manuscript Repository", |ui| {
             ui.horizontal(|ui| {
                 let edit = ui.add_sized(
-                    [ui.available_width() - 96.0, 28.0],
+                    [(ui.available_width() - 96.0).max(80.0), 28.0],
                     egui::TextEdit::singleline(&mut self.manage_form.paper_dir)
                         .hint_text("Select an existing manuscript folder containing sync.toml..."),
                 );
@@ -588,12 +697,12 @@ impl PaperlinkApp {
                 }
                 if ui
                     .add_enabled(
-                        !self.is_busy(),
+                        !busy,
                         egui::Button::new("Browse...").min_size(Vec2::new(86.0, 28.0)),
                     )
                     .clicked()
                 {
-                    self.pick_folder(ctx, PickerTarget::ManagePaper, "Select Manuscript Folder");
+                    pick_paper = true;
                 }
             });
 
@@ -627,6 +736,9 @@ impl PaperlinkApp {
                         .size(12.0)
                         .color(palette.text_muted),
                 );
+                if let Some(ref err) = self.manage_overview.error {
+                    ui.label(RichText::new(err).size(12.0).color(palette.error));
+                }
             } else if let Some(ref err) = self.manage_overview.error {
                 ui.label(RichText::new(err).size(12.0).color(palette.error));
             } else {
@@ -640,12 +752,25 @@ impl PaperlinkApp {
             }
         });
 
-        ui.add_space(12.0);
+        if pick_paper {
+            self.pick_folder(ctx, PickerTarget::ManagePaper, "Select Manuscript Folder");
+        }
+    }
 
-        section_card(ui, &palette, "Actions", |ui| {
-            let enabled = !self.is_busy() && self.manage_overview.valid_manuscript;
-            let paper_path = PathBuf::from(self.manage_form.paper_dir.trim());
+    fn render_manage_actions_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &Palette,
+    ) {
+        let enabled = !self.is_busy() && self.manage_overview.valid_manuscript;
+        let paper_path = PathBuf::from(self.manage_form.paper_dir.trim());
+        let mut start_sync = false;
+        let mut start_status = false;
+        let mut start_verify = false;
+        let mut pick_relink = false;
 
+        section_card(ui, palette, "Actions", |ui| {
             ui.horizontal_wrapped(|ui| {
                 let sync_btn =
                     egui::Button::new(RichText::new("Sync").strong().color(Color32::WHITE))
@@ -657,21 +782,8 @@ impl PaperlinkApp {
                         .min_size(Vec2::new(92.0, 32.0));
 
                 if ui.add_enabled(enabled, sync_btn).clicked() {
-                    let args = SyncArgs {
-                        paper: Some(paper_path.clone()),
-                        code: None,
-                        dry_run: self.manage_form.sync_dry_run,
-                        strict: self.manage_form.sync_strict,
-                        no_prune: self.manage_form.sync_no_prune,
-                        json: false,
-                    };
-                    let cwd = current_dir_fallback();
-                    let env_code = std::env::var(CODE_DIR_ENV_VAR).ok();
-                    self.spawn_task(ctx, "Running sync...", move || {
-                        execute_sync(&args, &cwd, env_code.as_deref())
-                    });
+                    start_sync = true;
                 }
-
                 if ui
                     .add_enabled(
                         enabled,
@@ -679,14 +791,8 @@ impl PaperlinkApp {
                     )
                     .clicked()
                 {
-                    let target = paper_path.clone();
-                    let cwd = current_dir_fallback();
-                    let env_code = std::env::var(CODE_DIR_ENV_VAR).ok();
-                    self.spawn_task(ctx, "Checking status...", move || {
-                        execute_status(target, &cwd, env_code.as_deref())
-                    });
+                    start_status = true;
                 }
-
                 if ui
                     .add_enabled(
                         enabled,
@@ -694,14 +800,8 @@ impl PaperlinkApp {
                     )
                     .clicked()
                 {
-                    let target = paper_path.clone();
-                    let strict = self.manage_form.verify_strict;
-                    let cwd = current_dir_fallback();
-                    self.spawn_task(ctx, "Verifying manuscript...", move || {
-                        execute_verify(target, strict, &cwd)
-                    });
+                    start_verify = true;
                 }
-
                 if ui
                     .add_enabled(
                         enabled,
@@ -709,11 +809,7 @@ impl PaperlinkApp {
                     )
                     .clicked()
                 {
-                    self.pick_folder(
-                        ctx,
-                        PickerTarget::ManageRelinkCode,
-                        "Select Local Codebase Checkout",
-                    );
+                    pick_relink = true;
                 }
             });
 
@@ -731,79 +827,121 @@ impl PaperlinkApp {
                 );
             });
         });
+
+        if start_sync {
+            let args = SyncArgs {
+                paper: Some(paper_path),
+                code: None,
+                dry_run: self.manage_form.sync_dry_run,
+                strict: self.manage_form.sync_strict,
+                no_prune: self.manage_form.sync_no_prune,
+                json: false,
+            };
+            let cwd = current_dir_fallback();
+            let env_code = std::env::var(CODE_DIR_ENV_VAR).ok();
+            self.spawn_task(ctx, "Running sync...", move || {
+                execute_sync(&args, &cwd, env_code.as_deref())
+            });
+        } else if start_status {
+            let cwd = current_dir_fallback();
+            let env_code = std::env::var(CODE_DIR_ENV_VAR).ok();
+            self.spawn_task(ctx, "Checking status...", move || {
+                execute_status(paper_path, &cwd, env_code.as_deref())
+            });
+        } else if start_verify {
+            let strict = self.manage_form.verify_strict;
+            let cwd = current_dir_fallback();
+            self.spawn_task(ctx, "Verifying manuscript...", move || {
+                execute_verify(paper_path, strict, &cwd)
+            });
+        } else if pick_relink {
+            self.pick_folder(
+                ctx,
+                PickerTarget::ManageRelinkCode,
+                "Select Local Codebase Checkout",
+            );
+        }
     }
 
     fn render_output_panel(&mut self, ui: &mut egui::Ui) {
-        let Some(result) = self.last_result.clone() else {
-            return;
-        };
         let palette = Palette::for_mode(self.dark_mode);
+        let mut clear_result = false;
+        let mut open_paper: Option<PathBuf> = None;
 
-        ui.add_space(12.0);
-        Frame::new()
-            .fill(palette.surface)
-            .corner_radius(CornerRadius::same(8))
-            .stroke(Stroke::new(
-                1.0,
-                if result.ok {
-                    palette.success
-                } else {
-                    palette.error
-                },
-            ))
-            .inner_margin(Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&result.headline)
-                            .strong()
-                            .color(if result.ok {
-                                palette.success
-                            } else {
-                                palette.error
-                            }),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Clear").clicked() {
-                            self.last_result = None;
-                        }
-                        if let Some(ref paper) = result.created_paper_dir {
-                            if ui.small_button("Open in Manage Tab").clicked() {
-                                self.manage_form.paper_dir = paper.to_string_lossy().into_owned();
-                                self.refresh_manage_overview();
-                                self.tab = ActiveTab::Manage;
+        if let Some(ref result) = self.last_result {
+            ui.add_space(12.0);
+            Frame::new()
+                .fill(palette.surface)
+                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(
+                    1.0,
+                    if result.ok {
+                        palette.success
+                    } else {
+                        palette.error
+                    },
+                ))
+                .inner_margin(Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&result.headline)
+                                .strong()
+                                .color(if result.ok {
+                                    palette.success
+                                } else {
+                                    palette.error
+                                }),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Clear").clicked() {
+                                clear_result = true;
                             }
-                        }
+                            if let Some(ref paper) = result.created_paper_dir {
+                                if ui.small_button("Open in Manage Tab").clicked() {
+                                    open_paper = Some(paper.clone());
+                                }
+                            }
+                        });
                     });
-                });
 
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .max_height(180.0)
-                    .show(ui, |ui| {
-                        for line in &result.lines {
-                            let color = match line.level {
-                                LogLevel::Info => palette.text_primary,
-                                LogLevel::Success => palette.success,
-                                LogLevel::Warn => palette.warn,
-                                LogLevel::Error => palette.error,
-                            };
-                            ui.label(
-                                RichText::new(&line.text)
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(color),
-                            );
-                        }
-                    });
-            });
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            for line in &result.lines {
+                                let color = match line.level {
+                                    LogLevel::Info => palette.text_primary,
+                                    LogLevel::Success => palette.success,
+                                    LogLevel::Warn => palette.warn,
+                                    LogLevel::Error => palette.error,
+                                };
+                                ui.label(
+                                    RichText::new(&line.text)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(color),
+                                );
+                            }
+                        });
+                });
+        }
+
+        if clear_result {
+            self.last_result = None;
+        }
+        if let Some(paper) = open_paper {
+            self.manage_form.paper_dir = paper.to_string_lossy().into_owned();
+            self.refresh_manage_overview();
+            self.tab = ActiveTab::Manage;
+        }
     }
 }
 
 impl eframe::App for PaperlinkApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker(ctx);
-        if self.is_busy() {
+        if self.is_busy() || self.git_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
 

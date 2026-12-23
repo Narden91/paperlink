@@ -280,6 +280,19 @@ impl PaperlinkError {
     }
 }
 
+impl From<walkdir::Error> for PaperlinkError {
+    fn from(err: walkdir::Error) -> Self {
+        let path = err.path().map(std::path::Path::to_path_buf);
+        match err.into_io_error() {
+            Some(source) => Self::Io { path, source },
+            None => Self::Io {
+                path,
+                source: std::io::Error::other("directory walk failed"),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -22,3 +22,6 @@ pub mod verify;
 pub mod watch;
 
 pub use error::{PaperlinkError, Result};
+
+/// Crate version recorded in generated headers and `MANIFEST.json`.
+pub const PAPERLINK_VERSION: &str = env!("CARGO_PKG_VERSION");

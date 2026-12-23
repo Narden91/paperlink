@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use paperlink::cli::{InitArgs, LinkArgs, StatusArgs, SyncArgs, VerifyArgs};
 use paperlink::config::{
-    ensure_outside_code_dir, load_local_config, load_sync_config, strip_verbatim_prefix,
+    default_study_name, ensure_outside_code_dir, is_valid_single_dir_name, load_local_config,
+    load_sync_config, strip_verbatim_prefix,
 };
 use paperlink::git::{GitMetadata, inspect_git};
 use paperlink::init::{run_init, run_link, sanitize_workspace_slug};
@@ -172,12 +173,7 @@ impl CreateForm {
         }
 
         if !self.study_name_custom {
-            if let Some(name) = clean.file_name() {
-                let s = name.to_string_lossy().into_owned();
-                if !s.is_empty() {
-                    self.study_name = s;
-                }
-            }
+            self.study_name = default_study_name(&clean);
         }
 
         if !self.folder_name_custom && !self.study_name.trim().is_empty() {
@@ -195,8 +191,24 @@ impl CreateForm {
         }
     }
 
-    /// Validate fields and preview the exact paths `paperlink init` will create.
+    /// Validate fields and preview the exact paths `paperlink init` will create,
+    /// including synchronous Git inspection (intended for tests and one-shot checks).
+    #[must_use]
     pub fn preview(&self) -> CreatePreview {
+        let (mut preview, canonical_code) = self.preview_with_git(None);
+        if let Some(canon) = canonical_code {
+            preview.code_git = inspect_git(&canon).ok().flatten();
+        }
+        preview
+    }
+
+    /// Validate fields and preview paths using pre-fetched `code_git` without spawning
+    /// any `git` subprocesses on the UI thread. Also returns the canonical `code_dir`.
+    #[must_use]
+    pub fn preview_with_git(
+        &self,
+        cached_git: Option<GitMetadata>,
+    ) -> (CreatePreview, Option<PathBuf>) {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
 
@@ -212,7 +224,7 @@ impl CreateForm {
             errors.push(format!("Codebase folder not found: {code_trimmed}"));
         } else if let Ok(canon) = fs::canonicalize(code_path) {
             code_dir_valid = true;
-            code_git = inspect_git(&canon).ok().flatten();
+            code_git = cached_git;
             canonical_code = Some(canon);
         } else {
             errors.push(format!("Cannot access codebase folder: {code_trimmed}"));
@@ -228,16 +240,18 @@ impl CreateForm {
                     .to_owned(),
             );
         }
-        if folder_trimmed.is_empty() {
+        let folder_valid = if folder_trimmed.is_empty() {
             errors.push("Enter a manuscript folder name.".to_owned());
-        } else if folder_trimmed.contains(['/', '\\'])
-            || folder_trimmed == "."
-            || folder_trimmed == ".."
-        {
+            false
+        } else if !is_valid_single_dir_name(folder_trimmed) {
             errors.push(
-                "Manuscript folder name must be a single folder name without slashes.".to_owned(),
+                "Manuscript folder name must be a single folder name without slashes or drive prefixes."
+                    .to_owned(),
             );
-        }
+            false
+        } else {
+            true
+        };
         if study_trimmed.is_empty() {
             errors.push("Enter a study name.".to_owned());
         }
@@ -245,12 +259,7 @@ impl CreateForm {
             errors.push("Select a manuscript template.".to_owned());
         }
 
-        let target_paper_dir = if !parent_trimmed.is_empty()
-            && !folder_trimmed.is_empty()
-            && !folder_trimmed.contains(['/', '\\'])
-            && folder_trimmed != "."
-            && folder_trimmed != ".."
-        {
+        let target_paper_dir = if !parent_trimmed.is_empty() && folder_valid {
             let raw_target = Path::new(parent_trimmed).join(folder_trimmed);
             if let Some(ref canon_code) = canonical_code {
                 match ensure_outside_code_dir(canon_code, &raw_target) {
@@ -308,25 +317,28 @@ impl CreateForm {
             None
         };
 
-        CreatePreview {
-            code_dir_valid,
-            code_git,
-            target_paper_dir,
-            workspace_file,
-            errors,
-            warnings,
-        }
+        (
+            CreatePreview {
+                code_dir_valid,
+                code_git,
+                target_paper_dir,
+                workspace_file,
+                errors,
+                warnings,
+            },
+            canonical_code,
+        )
     }
 
-    /// Build [`InitArgs`] when the form is valid.
-    pub fn to_init_args(&self) -> Option<InitArgs> {
-        let preview = self.preview();
+    /// Build [`InitArgs`] from an already-validated [`CreatePreview`] without re-running I/O.
+    #[must_use]
+    pub fn to_init_args_from_preview(&self, preview: &CreatePreview) -> Option<InitArgs> {
         if !preview.is_ready() {
             return None;
         }
         Some(InitArgs {
             code_dir: PathBuf::from(self.code_dir.trim()),
-            paper: preview.target_paper_dir,
+            paper: preview.target_paper_dir.clone(),
             template: self.selected_template.clone(),
             name: Some(self.study_name.trim().to_owned()),
             no_git: !self.init_git,
@@ -334,6 +346,13 @@ impl CreateForm {
             force: self.force,
             interactive: false,
         })
+    }
+
+    /// Build [`InitArgs`] when the form is valid.
+    #[must_use]
+    pub fn to_init_args(&self) -> Option<InitArgs> {
+        let preview = self.preview();
+        self.to_init_args_from_preview(&preview)
     }
 }
 
@@ -377,7 +396,10 @@ impl ManageForm {
         }
         match load_sync_config(dir) {
             Ok(cfg) => {
-                let linked_code_dir = load_local_config(dir).ok().flatten().map(|l| l.code_dir);
+                let (linked_code_dir, local_error) = match load_local_config(dir) {
+                    Ok(local) => (local.map(|l| l.code_dir), None),
+                    Err(err) => (None, Some(format!("Invalid .paperlink.local.toml: {err}"))),
+                };
                 let target = match cfg.output.target {
                     paperlink::config::OutputTarget::Latex => "latex",
                     paperlink::config::OutputTarget::Typst => "typst",
@@ -392,7 +414,7 @@ impl ManageForm {
                     tables_count: cfg.tables.len(),
                     files_count: cfg.files.len(),
                     metric_sources_count: cfg.metrics.sources.len() + cfg.metrics.csv_tables.len(),
-                    error: None,
+                    error: local_error,
                 }
             }
             Err(err) => ManuscriptOverview {
@@ -432,6 +454,7 @@ pub fn execute_create(init_args: &InitArgs, run_initial_sync: bool, cwd: &Path) 
                 lines.push(LogLine::warn(format!("  kept existing: {file}")));
             }
 
+            let mut initial_sync_failed = false;
             if run_initial_sync {
                 let sync_args = SyncArgs {
                     paper: Some(report.paper_dir.clone()),
@@ -456,14 +479,24 @@ pub fn execute_create(init_args: &InitArgs, run_initial_sync: bool, cwd: &Path) 
                         }
                     }
                     Err(err) => {
+                        initial_sync_failed = true;
                         lines.push(LogLine::warn(format!("Initial sync skipped/failed: {err}")));
                     }
                 }
             }
 
+            let headline = if initial_sync_failed {
+                format!(
+                    "Manuscript created at {} (initial sync failed)",
+                    report.paper_dir.display()
+                )
+            } else {
+                format!("Manuscript ready at {}", report.paper_dir.display())
+            };
+
             TaskResult {
                 ok: true,
-                headline: format!("Manuscript ready at {}", report.paper_dir.display()),
+                headline,
                 lines,
                 created_paper_dir: Some(report.paper_dir),
             }
@@ -719,6 +752,39 @@ mod tests {
         let bad_preview = form.preview();
         assert!(!bad_preview.is_ready());
         assert!(bad_preview.errors.iter().any(|e| e.contains("outside")));
+
+        // Drive-prefixed folder names must be rejected so Path::join cannot escape parent_dir.
+        form.parent_dir = root.path().to_string_lossy().into_owned();
+        form.folder_name = "C:escape".to_owned();
+        let (drive_preview, _) = form.preview_with_git(None);
+        assert!(!drive_preview.is_ready());
+        assert!(
+            drive_preview
+                .errors
+                .iter()
+                .any(|e| e.contains("drive prefixes"))
+        );
+    }
+
+    #[test]
+    fn manage_inspect_surfaces_malformed_local_config_error() {
+        let root = TempDir::new().unwrap();
+        fs::write(root.path().join("sync.toml"), "schema_version = 1\n").unwrap();
+        fs::write(root.path().join(".paperlink.local.toml"), "not = [valid\n").unwrap();
+
+        let manage = ManageForm {
+            paper_dir: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let overview = manage.inspect();
+        assert!(overview.valid_manuscript);
+        assert!(overview.linked_code_dir.is_none());
+        assert!(
+            overview
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains(".paperlink.local.toml"))
+        );
     }
 
     #[test]

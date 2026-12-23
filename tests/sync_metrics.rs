@@ -217,7 +217,7 @@ fn sync_metrics_end_to_end_json_toml_csv_and_globs() {
     .unwrap();
     fs::write(
         fx.code_dir.join("outputs/stats.csv"),
-        "key,value\np_value,0.00023\n",
+        "key,value\np_value,0.00023\nerror_rate,0.00023\n",
     )
     .unwrap();
     fs::write(
@@ -269,6 +269,11 @@ thousands = ","
 [metrics.format.p_value]
 scientific = true
 decimals = 1
+
+[metrics.format.error_rate]
+scientific = true
+percent = true
+decimals = 1
 "#,
     );
 
@@ -285,6 +290,7 @@ decimals = 1
 
     let tex = fs::read_to_string(paper.join("generated/results.tex")).unwrap();
     assert!(tex.contains(r"\defres{cohort_ukb_auc}{0.885}"));
+    assert!(tex.contains(r"\defres{error_rate}{\ensuremath{2.3 \times 10^{-2}}\%}"));
     assert!(tex.contains(r"\defres{n_samples}{12,400}"));
     assert!(tex.contains(r"\defres{p_value}{\ensuremath{2.3 \times 10^{-4}}}"));
     assert!(tex.contains(r"\defres{special}{50\% \& a\_b \textbackslash{} c}"));
@@ -294,6 +300,7 @@ decimals = 1
 
     let typ = fs::read_to_string(paper.join("generated/results.typ")).unwrap();
     assert!(typ.contains("  cohort_ukb_auc: \"0.885\",\n"));
+    assert!(typ.contains("  error_rate: \"2.3e-2%\",\n"));
     assert!(typ.contains("  n_samples: \"12,400\",\n"));
     assert!(typ.contains("  p_value: \"2.3e-4\",\n"));
     assert!(typ.contains("  test_auroc: \"0.914\",\n"));

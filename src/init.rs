@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use crate::cli::{InitArgs, LinkArgs};
 use crate::config::{
-    compute_relative_or_absolute, ensure_outside_code_dir, find_paper_root, strip_verbatim_prefix,
-    write_local_config,
+    LOCAL_CONFIG_TOML, compute_relative_or_absolute, default_study_name, ensure_outside_code_dir,
+    find_paper_root, strip_verbatim_prefix, validate_dest_within, write_local_config,
 };
 use crate::error::{PaperlinkError, Result};
 use crate::git::git_init;
@@ -73,11 +73,7 @@ pub fn run_init(args: &InitArgs, config_dir_override: Option<&Path>) -> Result<I
         fs::canonicalize(&args.code_dir).map_err(|e| PaperlinkError::io(&args.code_dir, e))?;
     let clean_code = strip_verbatim_prefix(&canonical_code);
 
-    let code_dir_name = clean_code
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "study".to_owned());
+    let code_dir_name = default_study_name(&clean_code);
 
     let parent_of_code = clean_code
         .parent()
@@ -128,6 +124,17 @@ pub fn run_init(args: &InitArgs, config_dir_override: Option<&Path>) -> Result<I
         });
     }
     let clean_paper = strip_verbatim_prefix(&canonical_paper);
+
+    // Validate all template destinations and local config before writing any files
+    // so `--force` into an existing directory with symlinks cannot escape `paper_dir` or enter `code_dir`.
+    for file in &template.files {
+        validate_dest_within(&canonical_paper, &canonical_code, Path::new(&file.rel_path))?;
+    }
+    validate_dest_within(
+        &canonical_paper,
+        &canonical_code,
+        Path::new(LOCAL_CONFIG_TOML),
+    )?;
 
     let mut created_files = Vec::new();
     let mut skipped_files = Vec::new();
@@ -199,15 +206,25 @@ pub fn run_init(args: &InitArgs, config_dir_override: Option<&Path>) -> Result<I
 /// Execute `paperlink link`, updating `.paperlink.local.toml` in an existing manuscript repo.
 pub fn run_link(args: &LinkArgs, cwd: &Path) -> Result<LinkReport> {
     let paper_dir = find_paper_root(args.paper.as_deref(), cwd)?;
+    let canonical_paper =
+        fs::canonicalize(&paper_dir).map_err(|e| PaperlinkError::io(&paper_dir, e))?;
 
-    if !args.code_dir.is_dir() {
-        return Err(PaperlinkError::CodeDirNotFound {
-            path: args.code_dir.clone(),
-        });
+    let raw_code = if args.code_dir.is_absolute() {
+        args.code_dir.clone()
+    } else {
+        cwd.join(&args.code_dir)
+    };
+    if !raw_code.is_dir() {
+        return Err(PaperlinkError::CodeDirNotFound { path: raw_code });
     }
     let canonical_code =
-        fs::canonicalize(&args.code_dir).map_err(|e| PaperlinkError::io(&args.code_dir, e))?;
+        fs::canonicalize(&raw_code).map_err(|e| PaperlinkError::io(&raw_code, e))?;
     let _ = ensure_outside_code_dir(&canonical_code, &paper_dir)?;
+    validate_dest_within(
+        &canonical_paper,
+        &canonical_code,
+        Path::new(LOCAL_CONFIG_TOML),
+    )?;
     let clean_code = strip_verbatim_prefix(&canonical_code);
 
     let stored_code_dir = compute_relative_or_absolute(&paper_dir, &clean_code);

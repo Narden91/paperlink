@@ -1,23 +1,25 @@
 //! `paperlink status`: drift detection across `code_dir`, `sync.toml`, and `generated/MANIFEST.json`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::PAPERLINK_VERSION;
 use crate::cli::StatusArgs;
 use crate::config::{
-    SyncConfig, find_paper_root, load_sync_config, path_to_slash_string, resolve_code_dir,
-    strip_verbatim_prefix, validate_relative_path, validate_source_within,
+    MANIFEST_FILENAME, SyncConfig, find_paper_root, load_sync_config, path_to_slash_string,
+    resolve_code_dir_from, strip_verbatim_prefix, validate_dest_within, validate_relative_path,
+    validate_source_within,
 };
 use crate::error::{PaperlinkError, Result};
 use crate::git::{GitMetadata, inspect_git};
 use crate::glob_resolve::{is_glob_pattern, resolve_all_artifacts};
-use crate::hash::{sha256_bytes, sha256_file};
+use crate::hash::sha256_file;
 use crate::manifest::{ArtifactCategory, ArtifactEntry, load_manifest};
 use crate::metrics::load_metrics;
-use crate::render::{render_latex, render_typst};
-use crate::sync::PAPERLINK_VERSION;
+use crate::render::render_configured_metrics;
 
 /// Drift classification for a single declared or recorded artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -109,10 +111,30 @@ pub fn compute_status(
     env_code_dir: Option<&str>,
 ) -> Result<StatusReport> {
     let paper_dir = find_paper_root(args.paper.as_deref(), cwd)?;
+    let canonical_paper =
+        fs::canonicalize(&paper_dir).map_err(|e| PaperlinkError::io(&paper_dir, e))?;
     let cfg = load_sync_config(&paper_dir)?;
-    let canonical_code = resolve_code_dir(&paper_dir, args.code.as_deref(), env_code_dir)?;
+    let canonical_code =
+        resolve_code_dir_from(&paper_dir, cwd, args.code.as_deref(), env_code_dir)?;
+
+    validate_dest_within(&canonical_paper, &canonical_code, &cfg.output.dir)?;
 
     let output_dir = paper_dir.join(&cfg.output.dir);
+    let canonical_output = if output_dir.exists() {
+        let canonical =
+            fs::canonicalize(&output_dir).map_err(|e| PaperlinkError::io(&output_dir, e))?;
+        if !canonical.starts_with(&canonical_paper) || canonical.starts_with(&canonical_code) {
+            return Err(PaperlinkError::PathTraversal {
+                path: output_dir,
+                reason: "output directory escaped paper_dir or entered code_dir".to_owned(),
+            });
+        }
+        validate_dest_within(&canonical, &canonical_code, Path::new(MANIFEST_FILENAME))?;
+        Some(canonical)
+    } else {
+        None
+    };
+
     let manifest = load_manifest(&output_dir)?;
     let current_git = inspect_git(&canonical_code)?;
 
@@ -134,6 +156,7 @@ pub fn compute_status(
     collect_file_artifact_status(
         &canonical_code,
         &output_dir,
+        canonical_output.as_deref(),
         &cfg,
         &manifest_by_dest,
         &mut seen_dests,
@@ -143,6 +166,7 @@ pub fn compute_status(
     collect_metrics_status(
         &canonical_code,
         &output_dir,
+        canonical_output.as_deref(),
         &cfg,
         current_git.as_ref(),
         &manifest_by_dest,
@@ -201,9 +225,11 @@ pub fn enforce_status_check(report: &StatusReport) -> Result<()> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_file_artifact_status(
     canonical_code: &Path,
     output_dir: &Path,
+    canonical_output: Option<&Path>,
     cfg: &SyncConfig,
     manifest_by_dest: &BTreeMap<String, &ArtifactEntry>,
     seen_dests: &mut BTreeSet<String>,
@@ -213,6 +239,9 @@ fn collect_file_artifact_status(
     match resolve_all_artifacts(canonical_code, cfg) {
         Ok(resolved) => {
             for art in resolved {
+                if let Some(canon_out) = canonical_output {
+                    validate_dest_within(canon_out, canonical_code, &art.dest_rel)?;
+                }
                 let (src_sha, _) = sha256_file(&art.source_abs)?;
                 let dest_abs = output_dir.join(&art.dest_rel);
                 let state = classify_item(
@@ -275,14 +304,18 @@ fn collect_file_artifact_status(
             match resolve_all_artifacts(canonical_code, &single_cfg) {
                 Ok(resolved) => {
                     for art in resolved {
-                        if let Some(first_src) = seen_dest_sources.get(&art.dest_slash) {
+                        let dest_ci = art.dest_slash.to_ascii_lowercase();
+                        if let Some(first_src) = seen_dest_sources.get(&dest_ci) {
                             return Err(PaperlinkError::DestinationCollision {
                                 dest: PathBuf::from(&art.dest_slash),
                                 first: PathBuf::from(first_src),
                                 second: PathBuf::from(&art.source_rel),
                             });
                         }
-                        seen_dest_sources.insert(art.dest_slash.clone(), art.source_rel.clone());
+                        seen_dest_sources.insert(dest_ci, art.source_rel.clone());
+                        if let Some(canon_out) = canonical_output {
+                            validate_dest_within(canon_out, canonical_code, &art.dest_rel)?;
+                        }
                         let (src_sha, _) = sha256_file(&art.source_abs)?;
                         let dest_abs = output_dir.join(&art.dest_rel);
                         let state = classify_item(
@@ -339,9 +372,11 @@ fn approximate_dest_slash(
     Ok(path_to_slash_string(&full))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_metrics_status(
     canonical_code: &Path,
     output_dir: &Path,
+    canonical_output: Option<&Path>,
     cfg: &SyncConfig,
     current_git: Option<&GitMetadata>,
     manifest_by_dest: &BTreeMap<String, &ArtifactEntry>,
@@ -359,8 +394,8 @@ fn collect_metrics_status(
         let rel = validate_relative_path(Path::new(src))?;
         let candidate = canonical_code.join(&rel);
         match validate_source_within(canonical_code, &candidate) {
-            Ok(_) => {}
-            Err(PaperlinkError::MissingSource { .. }) => {
+            Ok(canonical_src) if canonical_src.is_file() => {}
+            Ok(_) | Err(PaperlinkError::MissingSource { .. }) => {
                 missing_sources.push(path_to_slash_string(&rel));
             }
             Err(other) => return Err(other),
@@ -398,51 +433,23 @@ fn collect_metrics_status(
         .collect::<Vec<_>>()
         .join(",");
 
-    if cfg.output.target.includes_latex() {
-        let rendered = render_latex(
-            &loaded.entries,
-            &cfg.metrics.format,
-            PAPERLINK_VERSION,
-            current_git,
-        );
-        let expected_sha = sha256_bytes(rendered.as_bytes());
-        let dest_slash = cfg.metrics.latex_file.clone();
-        let dest_abs = output_dir.join(&dest_slash);
+    for rendered in render_configured_metrics(cfg, &loaded.entries, PAPERLINK_VERSION, current_git)
+    {
+        if let Some(canon_out) = canonical_output {
+            validate_dest_within(canon_out, canonical_code, Path::new(&rendered.dest_slash))?;
+        }
+        let dest_abs = output_dir.join(&rendered.dest_slash);
         let state = classify_item(
-            &expected_sha,
-            manifest_by_dest.get(&dest_slash).copied(),
+            &rendered.sha256,
+            manifest_by_dest.get(&rendered.dest_slash).copied(),
             &dest_abs,
         )?;
-        seen_dests.insert(dest_slash.clone());
+        seen_dests.insert(rendered.dest_slash.clone());
         items.push(StatusItem {
             state,
             category: ArtifactCategory::Metrics,
             source: source_label.clone(),
-            dest: dest_slash,
-        });
-    }
-
-    if cfg.output.target.includes_typst() {
-        let rendered = render_typst(
-            &loaded.entries,
-            &cfg.metrics.format,
-            PAPERLINK_VERSION,
-            current_git,
-        );
-        let expected_sha = sha256_bytes(rendered.as_bytes());
-        let dest_slash = cfg.metrics.typst_file.clone();
-        let dest_abs = output_dir.join(&dest_slash);
-        let state = classify_item(
-            &expected_sha,
-            manifest_by_dest.get(&dest_slash).copied(),
-            &dest_abs,
-        )?;
-        seen_dests.insert(dest_slash.clone());
-        items.push(StatusItem {
-            state,
-            category: ArtifactCategory::Metrics,
-            source: source_label,
-            dest: dest_slash,
+            dest: rendered.dest_slash,
         });
     }
 

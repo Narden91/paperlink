@@ -3,9 +3,51 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::config::MetricFormatRule;
+use crate::config::{MetricFormatRule, SyncConfig};
 use crate::git::GitMetadata;
+use crate::hash::sha256_bytes;
 use crate::metrics::{FormattedScalar, MetricEntry, MetricValue, format_scalar};
+
+/// One rendered metrics artifact (`results.tex` or `results.typ`) with its SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedMetricFile {
+    /// Destination path relative to `output.dir`, using `/` separators.
+    pub dest_slash: String,
+    /// Deterministic UTF-8 bytes with `\n` line endings.
+    pub bytes: Vec<u8>,
+    /// Lowercase hex SHA-256 digest of `bytes`.
+    pub sha256: String,
+}
+
+/// Render every configured metric output (`latex`, `typst`, or `both`) in deterministic order.
+#[must_use]
+pub fn render_configured_metrics(
+    cfg: &SyncConfig,
+    entries: &BTreeMap<String, MetricEntry>,
+    paperlink_version: &str,
+    git: Option<&GitMetadata>,
+) -> Vec<RenderedMetricFile> {
+    let mut outputs = Vec::new();
+    if cfg.output.target.includes_latex() {
+        let bytes = render_latex(entries, &cfg.metrics.format, paperlink_version, git).into_bytes();
+        let sha256 = sha256_bytes(&bytes);
+        outputs.push(RenderedMetricFile {
+            dest_slash: cfg.metrics.latex_file.clone(),
+            bytes,
+            sha256,
+        });
+    }
+    if cfg.output.target.includes_typst() {
+        let bytes = render_typst(entries, &cfg.metrics.format, paperlink_version, git).into_bytes();
+        let sha256 = sha256_bytes(&bytes);
+        outputs.push(RenderedMetricFile {
+            dest_slash: cfg.metrics.typst_file.clone(),
+            bytes,
+            sha256,
+        });
+    }
+    outputs
+}
 
 /// Escape LaTeX special characters in a single pass over `s.chars()`.
 ///
@@ -66,17 +108,29 @@ pub fn format_for_latex(value: &MetricValue, rule: Option<&MetricFormatRule>) ->
     match format_scalar(value, rule) {
         FormattedScalar::Plain { text, raw } => {
             if raw {
-                text
+                normalize_lf(&text)
             } else {
                 escape_latex(&text)
             }
         }
         FormattedScalar::Percent { body, raw } => {
-            let escaped = if raw { body } else { escape_latex(&body) };
+            let escaped = if raw {
+                normalize_lf(&body)
+            } else {
+                escape_latex(&body)
+            };
             format!(r"{escaped}\%")
         }
-        FormattedScalar::Scientific { mantissa, exponent } => {
-            format!(r"\ensuremath{{{mantissa} \times 10^{{{exponent}}}}}")
+        FormattedScalar::Scientific {
+            mantissa,
+            exponent,
+            percent,
+        } => {
+            if percent {
+                format!(r"\ensuremath{{{mantissa} \times 10^{{{exponent}}}}}\%")
+            } else {
+                format!(r"\ensuremath{{{mantissa} \times 10^{{{exponent}}}}}")
+            }
         }
     }
 }
@@ -87,8 +141,22 @@ pub fn format_for_typst(value: &MetricValue, rule: Option<&MetricFormatRule>) ->
     match format_scalar(value, rule) {
         FormattedScalar::Plain { text, .. } => escape_typst(&text),
         FormattedScalar::Percent { body, .. } => format!("{}%", escape_typst(&body)),
-        FormattedScalar::Scientific { mantissa, exponent } => format!("{mantissa}e{exponent}"),
+        FormattedScalar::Scientific {
+            mantissa,
+            exponent,
+            percent,
+        } => {
+            if percent {
+                format!("{mantissa}e{exponent}%")
+            } else {
+                format!("{mantissa}e{exponent}")
+            }
+        }
     }
+}
+
+fn normalize_lf(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// Render `generated/results.tex` deterministically with `\n` line endings.
@@ -316,5 +384,28 @@ mod tests {
         assert!(!escaped.contains('\r'));
         assert!(!escaped.contains('\n'));
         assert_eq!(escaped, r"line1  line2 50\%");
+
+        let raw_rule = MetricFormatRule {
+            raw: true,
+            ..Default::default()
+        };
+        let raw_tex = format_for_latex(&MetricValue::Text("a\r\nb\rc".to_owned()), Some(&raw_rule));
+        assert!(!raw_tex.contains('\r'));
+        assert_eq!(raw_tex, "a\nb\nc");
+
+        let sci_pct = MetricFormatRule {
+            scientific: true,
+            percent: true,
+            decimals: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_for_latex(&MetricValue::Float(0.00023), Some(&sci_pct)),
+            r"\ensuremath{2.3 \times 10^{-2}}\%"
+        );
+        assert_eq!(
+            format_for_typst(&MetricValue::Float(0.00023), Some(&sci_pct)),
+            "2.3e-2%"
+        );
     }
 }

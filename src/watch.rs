@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::cli::{SyncArgs, WatchArgs};
-use crate::config::{SYNC_TOML, find_paper_root, load_sync_config, resolve_code_dir};
+use crate::config::{
+    SYNC_TOML, find_paper_root, load_sync_config, resolve_code_dir_from, strip_verbatim_prefix,
+};
 use crate::error::{PaperlinkError, Result};
 use crate::glob_resolve::collect_watch_roots;
 use crate::sync::{SyncReport, run_sync};
@@ -32,7 +34,7 @@ pub fn run_watch(args: &WatchArgs, cwd: &Path, env_code_dir: Option<&str>) -> Re
     let stop_flag = Arc::new(AtomicBool::new(false));
     let handler_flag = Arc::clone(&stop_flag);
     ctrlc::set_handler(move || {
-        handler_flag.store(true, Ordering::SeqCst);
+        handler_flag.store(true, Ordering::Release);
     })
     .map_err(|e| PaperlinkError::Watch {
         message: format!("failed to install Ctrl-C handler: {e}"),
@@ -53,7 +55,8 @@ pub fn run_watch_until(
 ) -> Result<WatchStats> {
     let paper_dir = find_paper_root(args.paper.as_deref(), cwd)?;
     let cfg = load_sync_config(&paper_dir)?;
-    let canonical_code = resolve_code_dir(&paper_dir, args.code.as_deref(), env_code_dir)?;
+    let canonical_code =
+        resolve_code_dir_from(&paper_dir, cwd, args.code.as_deref(), env_code_dir)?;
     let sync_toml_path = paper_dir.join(SYNC_TOML);
 
     let sync_args = SyncArgs {
@@ -65,9 +68,7 @@ pub fn run_watch_until(
         json: false,
     };
 
-    let mut stats = WatchStats::default();
-    execute_logged_sync(&sync_args, cwd, env_code_dir, &mut stats);
-
+    // Register watchers before the initial sync so changes made during initial sync are never missed.
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
     let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |res| {
         let _ = tx.send(res);
@@ -86,12 +87,15 @@ pub fn run_watch_until(
     let mut watched_roots: BTreeSet<PathBuf> = BTreeSet::new();
     update_watched_roots(&mut watcher, &mut watched_roots, &canonical_code, &cfg)?;
 
+    let mut stats = WatchStats::default();
+    execute_logged_sync(&sync_args, cwd, env_code_dir, &mut stats);
+
     let debounce = Duration::from_millis(args.debounce_ms);
     let poll_slice = Duration::from_millis(50);
     let mut pending_last_event: Option<Instant> = None;
     let mut config_changed = false;
 
-    while !stop_flag.load(Ordering::Relaxed) {
+    while !stop_flag.load(Ordering::Acquire) {
         let wait_time = match pending_last_event {
             Some(last) => debounce.saturating_sub(last.elapsed()).min(poll_slice),
             None => poll_slice,
@@ -152,20 +156,21 @@ fn classify_watch_event(
         return None;
     }
 
-    let sync_toml_name = sync_toml_path.file_name();
-    let sync_toml_parent = sync_toml_path.parent();
+    let norm_sync_toml = strip_verbatim_prefix(sync_toml_path);
+    let sync_toml_name = norm_sync_toml.file_name();
+    let sync_toml_parent = norm_sync_toml.parent();
+    let norm_code = strip_verbatim_prefix(canonical_code);
 
     for path in &event.paths {
+        let norm_path = strip_verbatim_prefix(path);
         if path == sync_toml_path
-            || (path.file_name() == sync_toml_name && path.parent() == sync_toml_parent)
+            || norm_path == norm_sync_toml
+            || (norm_path.file_name() == sync_toml_name && norm_path.parent() == sync_toml_parent)
         {
             return Some(TriggerKind::Config);
         }
         // Check both verbatim and stripped paths so Windows/Unix event paths match reliably.
-        if path.starts_with(canonical_code)
-            || crate::config::strip_verbatim_prefix(path)
-                .starts_with(crate::config::strip_verbatim_prefix(canonical_code))
-        {
+        if path.starts_with(canonical_code) || norm_path.starts_with(&norm_code) {
             // Ignore `.git` metadata churn inside `code_dir`.
             if !path.components().any(|c| c.as_os_str() == ".git") {
                 return Some(TriggerKind::Code);
@@ -185,6 +190,12 @@ fn update_watched_roots(
     let desired: BTreeSet<PathBuf> = collect_watch_roots(canonical_code, cfg)
         .into_iter()
         .collect();
+
+    let stale: Vec<PathBuf> = watched_roots.difference(&desired).cloned().collect();
+    for old in stale {
+        let _ = watcher.unwatch(&old);
+        watched_roots.remove(&old);
+    }
 
     for root in &desired {
         if !watched_roots.contains(root) {

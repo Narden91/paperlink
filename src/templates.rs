@@ -123,19 +123,7 @@ pub fn substitute_study_name(bytes: &[u8], study_name: &str) -> Vec<u8> {
 fn load_user_template(name: &str, dir: &Path) -> Result<Template> {
     let mut files: Vec<TemplateFile> = Vec::new();
     for entry_res in WalkDir::new(dir).follow_links(false) {
-        let entry = entry_res.map_err(|e| {
-            let path = e.path().map(Path::to_path_buf);
-            match e.into_io_error() {
-                Some(io_err) => PaperlinkError::Io {
-                    path,
-                    source: io_err,
-                },
-                None => PaperlinkError::Io {
-                    path,
-                    source: std::io::Error::other("template walk failed"),
-                },
-            }
-        })?;
+        let entry = entry_res?;
         if !entry.file_type().is_file() {
             continue;
         }

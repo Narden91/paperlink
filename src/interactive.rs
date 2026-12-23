@@ -5,7 +5,10 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use crate::cli::{InitArgs, SyncArgs};
-use crate::config::{ensure_outside_code_dir, strip_verbatim_prefix};
+use crate::config::{
+    default_study_name, ensure_outside_code_dir_from, is_valid_single_dir_name,
+    strip_verbatim_prefix,
+};
 use crate::error::{PaperlinkError, Result};
 use crate::init::{InitReport, run_init};
 use crate::sync::{SyncReport, run_sync};
@@ -47,6 +50,17 @@ pub fn prompt_init_wizard<R: BufRead, W: Write>(
     defaults: &InitArgs,
     config_dir_override: Option<&Path>,
 ) -> Result<Option<WizardPlan>> {
+    let cwd = std::env::current_dir().map_err(PaperlinkError::io_plain)?;
+    prompt_init_wizard_in_dir(reader, writer, defaults, &cwd, config_dir_override)
+}
+
+fn prompt_init_wizard_in_dir<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    defaults: &InitArgs,
+    cwd: &Path,
+    config_dir_override: Option<&Path>,
+) -> Result<Option<WizardPlan>> {
     writeln!(writer, "paperlink setup wizard").map_err(PaperlinkError::io_plain)?;
     writeln!(
         writer,
@@ -54,16 +68,13 @@ pub fn prompt_init_wizard<R: BufRead, W: Write>(
     )
     .map_err(PaperlinkError::io_plain)?;
 
-    let (code_dir, canonical_code) = prompt_code_dir(reader, writer, &defaults.code_dir)?;
+    let (code_dir, canonical_code) = prompt_code_dir(reader, writer, &defaults.code_dir, cwd)?;
     let clean_code = strip_verbatim_prefix(&canonical_code);
 
-    let default_name = defaults.name.clone().unwrap_or_else(|| {
-        clean_code
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "study".to_owned())
-    });
+    let default_name = defaults
+        .name
+        .clone()
+        .unwrap_or_else(|| default_study_name(&clean_code));
 
     let default_parent = defaults
         .paper
@@ -71,7 +82,7 @@ pub fn prompt_init_wizard<R: BufRead, W: Write>(
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| clean_code.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."));
+        .unwrap_or_else(|| cwd.to_path_buf());
 
     let study_name = prompt_text(reader, writer, "Study name", &default_name)?;
 
@@ -86,6 +97,7 @@ pub fn prompt_init_wizard<R: BufRead, W: Write>(
         reader,
         writer,
         &canonical_code,
+        cwd,
         &default_parent,
         &default_folder_name,
     )?;
@@ -164,7 +176,8 @@ pub fn run_init_wizard<R: BufRead, W: Write>(
     cwd: &Path,
     config_dir_override: Option<&Path>,
 ) -> Result<WizardOutcome> {
-    let Some(plan) = prompt_init_wizard(reader, writer, defaults, config_dir_override)? else {
+    let Some(plan) = prompt_init_wizard_in_dir(reader, writer, defaults, cwd, config_dir_override)?
+    else {
         return Ok(WizardOutcome::Cancelled);
     };
 
@@ -193,15 +206,21 @@ fn prompt_code_dir<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     default: &Path,
+    cwd: &Path,
 ) -> Result<(PathBuf, PathBuf)> {
     let default_display = default.to_string_lossy().into_owned();
     loop {
         let raw = read_line_with_default(reader, writer, "Codebase folder", &default_display)?;
-        let candidate = PathBuf::from(strip_surrounding_quotes(&raw));
+        let typed = PathBuf::from(strip_surrounding_quotes(&raw));
+        let candidate = if typed.is_absolute() {
+            typed
+        } else {
+            cwd.join(typed)
+        };
         if candidate.is_dir() {
             let canonical =
                 fs::canonicalize(&candidate).map_err(|e| PaperlinkError::io(&candidate, e))?;
-            return Ok((candidate, canonical));
+            return Ok((strip_verbatim_prefix(&canonical), canonical));
         }
         writeln!(
             writer,
@@ -216,6 +235,7 @@ fn prompt_paper_dir<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     canonical_code: &Path,
+    cwd: &Path,
     default_parent: &Path,
     default_folder_name: &str,
 ) -> Result<PathBuf> {
@@ -236,11 +256,7 @@ fn prompt_paper_dir<R: BufRead, W: Write>(
 
         let parent_path = PathBuf::from(strip_surrounding_quotes(&parent_raw));
         let folder_name = strip_surrounding_quotes(&folder_raw);
-        if folder_name.is_empty()
-            || folder_name.contains(['/', '\\'])
-            || folder_name == "."
-            || folder_name == ".."
-        {
+        if !is_valid_single_dir_name(folder_name) {
             writeln!(
                 writer,
                 "  Invalid folder name `{folder_name}`. Use a single folder name without slashes."
@@ -250,7 +266,7 @@ fn prompt_paper_dir<R: BufRead, W: Write>(
         }
 
         let target = parent_path.join(folder_name);
-        match ensure_outside_code_dir(canonical_code, &target) {
+        match ensure_outside_code_dir_from(canonical_code, cwd, &target) {
             Ok(safe_target) => return Ok(safe_target),
             Err(err) => {
                 writeln!(
