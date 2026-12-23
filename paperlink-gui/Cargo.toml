@@ -1,0 +1,27 @@
+[package]
+name = "paperlink-gui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Cross-platform desktop application for paperlink (Linux and Windows)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/<OWNER>/paperlink"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+paperlink = { path = ".." }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }

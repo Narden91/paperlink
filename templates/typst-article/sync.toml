@@ -1,0 +1,20 @@
+schema_version = 1
+
+[output]
+dir = "generated"
+target = "typst"
+prune = true
+
+[figures]
+# "outputs/fig1.pdf" = "fig1.pdf"
+# "outputs/ablation/*.pdf" = "ablation/"
+
+[tables]
+# "outputs/table1.tex" = "table1.tex"
+
+[files]
+
+[metrics]
+sources = []
+key_separator = "_"
+typst_file = "results.typ"

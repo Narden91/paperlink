@@ -1,0 +1,11 @@
+build/
+.paperlink.local.toml
+*.synctex.gz
+*.aux
+*.log
+*.bbl
+*.blg
+*.out
+*.toc
+*.fls
+*.fdb_latexmk

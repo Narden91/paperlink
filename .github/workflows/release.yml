@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: paperlink
+            gui_bin: paperlink-gui
+            build_gui: true
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+            bin: paperlink
+            gui_bin: ""
+            build_gui: false
+          - target: x86_64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+            bin: paperlink
+            gui_bin: ""
+            build_gui: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: paperlink.exe
+            gui_bin: paperlink-gui.exe
+            build_gui: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p paperlink --target ${{ matrix.target }}
+      - name: Build desktop app
+        if: matrix.build_gui
+        run: cargo build --release --locked -p paperlink-gui --target ${{ matrix.target }}
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          stage="paperlink-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/${stage}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${stage}/"
+          if [ "${{ matrix.build_gui }}" = "true" ]; then
+            cp "target/${{ matrix.target }}/release/${{ matrix.gui_bin }}" "dist/${stage}/"
+          fi
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/${stage}/"
+          cp -r skills "dist/${stage}/skills"
+          tar -C dist -czf "dist/${stage}.tar.gz" "${stage}"
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $stage = "paperlink-$($env:GITHUB_REF_NAME)-${{ matrix.target }}"
+          $dir = "dist/$stage"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" $dir
+          if ("${{ matrix.build_gui }}" -eq "true") {
+            Copy-Item "target/${{ matrix.target }}/release/${{ matrix.gui_bin }}" $dir
+          }
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE $dir
+          Copy-Item -Recurse skills "$dir/skills"
+          Compress-Archive -Path $dir -DestinationPath "dist/$stage.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+  publish:
+    name: Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        working-directory: artifacts
+        run: sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+      - name: Upload to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt

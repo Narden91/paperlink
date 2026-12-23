@@ -1,0 +1,30 @@
+\documentclass[11pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+% Result macro definitions read from generated/results.tex
+\newcommand{\defres}[2]{\expandafter\def\csname res@#1\endcsname{#2}}
+\newcommand{\res}[1]{%
+  \ifcsname res@#1\endcsname
+    \csname res@#1\endcsname
+  \else
+    \textbf{[MISSING: \texttt{\detokenize{#1}}]}%
+  \fi
+}
+\IfFileExists{generated/results.tex}{\input{generated/results.tex}}{}
+
+\title{{{study_name}}}
+\author{Author Name}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\input{sections/01_introduction}
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}
